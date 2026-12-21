@@ -896,7 +896,8 @@ pub async fn address_csv(
             .list_addr_txs(&addr_key, None, 10_000)
             .unwrap_or_default();
 
-        let mut csv = String::from("height,tx_index,txid,delta_sat,delta_firo\n");
+        let mut csv = String::with_capacity(42 + rows.len().saturating_mul(96));
+        csv.push_str("height,tx_index,txid,delta_sat,delta_firo\n");
         let mut cached_block: Option<(u32, Option<Block>)> = None;
         for (h, idx, delta) in rows {
             if cached_block.as_ref().is_none_or(|(ch, _)| *ch != h) {
@@ -905,9 +906,15 @@ pub async fn address_csv(
             let txid = cached_block
                 .as_ref()
                 .and_then(|(_, blk)| blk.as_ref())
-                .and_then(|b| b.transactions.get(idx as usize).map(Transaction::txid))
-                .map_or_else(String::new, |t| t.to_string());
-            let _ = writeln!(csv, "{h},{idx},{txid},{delta},{}", fmt_firo_signed(delta));
+                .and_then(|b| b.transactions.get(idx as usize).map(Transaction::txid));
+            match txid {
+                Some(t) => {
+                    let _ = writeln!(csv, "{h},{idx},{t},{delta},{}", fmt_firo_signed(delta));
+                }
+                None => {
+                    let _ = writeln!(csv, "{h},{idx},,{delta},{}", fmt_firo_signed(delta));
+                }
+            }
         }
         csv
     })

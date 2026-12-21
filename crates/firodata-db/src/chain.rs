@@ -2,6 +2,7 @@
 //! indexing, rolling undo log for reorgs, and lock-free read queries.
 
 use std::borrow::Cow;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -1152,6 +1153,7 @@ impl ChainStore {
             }
 
             let mut overlay = BatchOverlay::default();
+            let mut surviving_touched_days: HashSet<u32> = HashSet::new();
 
             for h in ((target_height + 1)..=current_tip).rev() {
                 let Some(undo) = overlay.undo_log.remove_returning(h, |&k| {
@@ -1265,8 +1267,10 @@ impl ChainStore {
                         .spark_spends
                         .saturating_sub(u64::from(undo.spark_spends));
                     if daily.block_count == 0 {
+                        surviving_touched_days.remove(&undo.day);
                         overlay.chart_daily.remove_blind(undo.day);
                     } else {
+                        surviving_touched_days.insert(undo.day);
                         overlay.chart_daily.insert_any(undo.day, daily);
                     }
                 }
@@ -1308,6 +1312,42 @@ impl ChainStore {
                 &mut chart_daily_tbl,
                 &mut undo_tbl,
             )?;
+
+            let tip_day = new_tip_meta.time / 86_400;
+            if surviving_touched_days.remove(&tip_day) {
+                let tip_daily_opt = chart_daily_tbl
+                    .get(tip_day)?
+                    .map(|v| decode::<DailyStats>(v.value()))
+                    .transpose()?;
+                if let Some(mut tip_daily) = tip_daily_opt {
+                    tip_daily.last_bits = new_tip_meta.bits;
+                    chart_daily_tbl.insert(tip_day, encode(&tip_daily)?.as_slice())?;
+                }
+            }
+            if !surviving_touched_days.is_empty() && target_height > 0 {
+                for scan_h in (0..target_height).rev() {
+                    let Some(raw_meta) = blocks_tbl.get(scan_h)? else {
+                        continue;
+                    };
+                    let meta: BlockMeta = decode(raw_meta.value())?;
+                    drop(raw_meta);
+                    let d = meta.time / 86_400;
+                    if surviving_touched_days.remove(&d) {
+                        let daily_opt = chart_daily_tbl
+                            .get(d)?
+                            .map(|v| decode::<DailyStats>(v.value()))
+                            .transpose()?;
+                        if let Some(mut daily) = daily_opt {
+                            daily.last_bits = meta.bits;
+                            chart_daily_tbl.insert(d, encode(&daily)?.as_slice())?;
+                        }
+                        if surviving_touched_days.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+
             summary.indexed_height = Some(target_height);
             summary.indexed_hash = new_tip_meta.hash;
             if summary
@@ -2083,55 +2123,67 @@ impl<K: Ord + Clone, V> StagedTable<K, V> {
     }
 
     fn insert_fresh(&mut self, key: K, val: V) {
-        let next = match self.entries.remove(&key) {
-            None | Some(EntryState::Absent | EntryState::FreshInsert(_)) => {
-                EntryState::FreshInsert(val)
+        match self.entries.entry(key) {
+            Entry::Vacant(v) => {
+                v.insert(EntryState::FreshInsert(val));
             }
-            Some(EntryState::Clean(_) | EntryState::DirtyUpdate(_) | EntryState::DirtyDelete) => {
-                EntryState::DirtyUpdate(val)
+            Entry::Occupied(mut o) => {
+                let next = match o.get() {
+                    EntryState::Absent | EntryState::FreshInsert(_) => EntryState::FreshInsert(val),
+                    EntryState::Clean(_) | EntryState::DirtyUpdate(_) | EntryState::DirtyDelete => {
+                        EntryState::DirtyUpdate(val)
+                    }
+                };
+                *o.get_mut() = next;
             }
-        };
-        self.entries.insert(key, next);
+        }
     }
 
     fn insert_any(&mut self, key: K, val: V) {
-        let next = match self.entries.remove(&key) {
-            Some(EntryState::Absent | EntryState::FreshInsert(_)) => EntryState::FreshInsert(val),
-            None
-            | Some(EntryState::Clean(_) | EntryState::DirtyUpdate(_) | EntryState::DirtyDelete) => {
-                EntryState::DirtyUpdate(val)
+        match self.entries.entry(key) {
+            Entry::Vacant(v) => {
+                v.insert(EntryState::DirtyUpdate(val));
             }
-        };
-        self.entries.insert(key, next);
+            Entry::Occupied(mut o) => {
+                let next = match o.get() {
+                    EntryState::Absent | EntryState::FreshInsert(_) => EntryState::FreshInsert(val),
+                    EntryState::Clean(_) | EntryState::DirtyUpdate(_) | EntryState::DirtyDelete => {
+                        EntryState::DirtyUpdate(val)
+                    }
+                };
+                *o.get_mut() = next;
+            }
+        }
     }
 
     fn remove_returning<F>(&mut self, key: K, load: F) -> Result<Option<V>>
     where
         F: FnOnce(&K) -> Result<Option<V>>,
     {
-        match self.entries.remove(&key) {
-            Some(EntryState::Absent) => {
-                self.entries.insert(key, EntryState::Absent);
-                Ok(None)
-            }
-            Some(EntryState::DirtyDelete) => {
-                self.entries.insert(key, EntryState::DirtyDelete);
-                Ok(None)
-            }
-            Some(EntryState::FreshInsert(v)) => {
-                self.entries.insert(key, EntryState::Absent);
-                Ok(Some(v))
-            }
-            Some(EntryState::Clean(v) | EntryState::DirtyUpdate(v)) => {
-                self.entries.insert(key, EntryState::DirtyDelete);
-                Ok(Some(v))
-            }
-            None => {
-                if let Some(v) = load(&key)? {
-                    self.entries.insert(key, EntryState::DirtyDelete);
-                    Ok(Some(v))
+        match self.entries.entry(key) {
+            Entry::Occupied(mut o) => match o.get_mut() {
+                EntryState::Absent | EntryState::DirtyDelete => Ok(None),
+                state @ EntryState::FreshInsert(_) => {
+                    let prev = std::mem::replace(state, EntryState::Absent);
+                    match prev {
+                        EntryState::FreshInsert(v) => Ok(Some(v)),
+                        _ => unreachable!(),
+                    }
+                }
+                state @ (EntryState::Clean(_) | EntryState::DirtyUpdate(_)) => {
+                    let prev = std::mem::replace(state, EntryState::DirtyDelete);
+                    match prev {
+                        EntryState::Clean(v) | EntryState::DirtyUpdate(v) => Ok(Some(v)),
+                        _ => unreachable!(),
+                    }
+                }
+            },
+            Entry::Vacant(v) => {
+                if let Some(val) = load(v.key())? {
+                    v.insert(EntryState::DirtyDelete);
+                    Ok(Some(val))
                 } else {
-                    self.entries.insert(key, EntryState::Absent);
+                    v.insert(EntryState::Absent);
                     Ok(None)
                 }
             }
@@ -2139,14 +2191,20 @@ impl<K: Ord + Clone, V> StagedTable<K, V> {
     }
 
     fn remove_blind(&mut self, key: K) {
-        let next = match self.entries.remove(&key) {
-            Some(EntryState::Absent | EntryState::FreshInsert(_)) => EntryState::Absent,
-            None
-            | Some(EntryState::Clean(_) | EntryState::DirtyUpdate(_) | EntryState::DirtyDelete) => {
-                EntryState::DirtyDelete
+        match self.entries.entry(key) {
+            Entry::Vacant(v) => {
+                v.insert(EntryState::DirtyDelete);
             }
-        };
-        self.entries.insert(key, next);
+            Entry::Occupied(mut o) => {
+                let next = match o.get() {
+                    EntryState::Absent | EntryState::FreshInsert(_) => EntryState::Absent,
+                    EntryState::Clean(_) | EntryState::DirtyUpdate(_) | EntryState::DirtyDelete => {
+                        EntryState::DirtyDelete
+                    }
+                };
+                *o.get_mut() = next;
+            }
+        }
     }
 }
 

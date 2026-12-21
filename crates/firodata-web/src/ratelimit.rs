@@ -1,7 +1,7 @@
 //! Lightweight, bounded per-IP token-bucket rate limiter middleware for Axum.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -249,17 +249,7 @@ pub async fn rate_limit_middleware(
 /// Collapses IPv6 clients to their `/64` subnet prefix and unwraps IPv4-mapped IPv6
 /// addresses so a single IPv6 allocation cannot create unbounded rate-limit buckets.
 fn normalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                IpAddr::V4(v4)
-            } else {
-                let prefix = u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
-                IpAddr::V6(Ipv6Addr::from(prefix))
-            }
-        }
-    }
+    firodata_db::normalize_ip_subnet(ip)
 }
 
 #[cfg(test)]

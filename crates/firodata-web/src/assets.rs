@@ -1,9 +1,10 @@
 //! Embedded static assets (`public/`) with SHA-256 content-hash cache busting.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::Path;
 use axum::http::{HeaderValue, Response, StatusCode, header};
 use rust_embed::Embed;
@@ -49,6 +50,10 @@ pub async fn serve_asset(Path(path): Path<String>) -> Response<Body> {
     };
 
     let mime = mime_guess::from_path(trimmed).first_or_octet_stream();
+    let body = match file.data {
+        Cow::Borrowed(slice) => Body::from(Bytes::from_static(slice)),
+        Cow::Owned(vec) => Body::from(vec),
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header(
@@ -60,6 +65,6 @@ pub async fn serve_asset(Path(path): Path<String>) -> Response<Body> {
             header::CACHE_CONTROL,
             HeaderValue::from_static("public, max-age=31536000, immutable"),
         )
-        .body(Body::from(file.data.into_owned()))
+        .body(body)
         .expect("valid asset response")
 }

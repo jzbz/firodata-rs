@@ -180,3 +180,66 @@ fn rollback_subcommand_handles_missing_dir_noop_and_valid_rollback() {
         String::from_utf8_lossy(&out_noop.stderr)
     );
 }
+
+#[test]
+fn crawl_subcommand_does_not_create_chain_db_and_tolerates_locked_chain_db() {
+    let bin = env!("CARGO_BIN_EXE_firodata");
+    let guard = TempDirGuard::new("crawl");
+
+    // 1. Standalone crawl-only directory: `firodata crawl --once` must not create `chain.redb`
+    //    or `blocks/`.
+    let crawl_only = guard.0.join("crawl-only");
+    let out_crawl = Command::new(bin)
+        .args([
+            "--network",
+            "regtest",
+            "--data-dir",
+            crawl_only.to_str().unwrap(),
+            "crawl",
+            "--once",
+            "--no-tor",
+            "--skip-geo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_crawl.status.success(),
+        "standalone crawl failed: {}",
+        String::from_utf8_lossy(&out_crawl.stderr)
+    );
+    assert!(
+        crawl_only.join("crawler.redb").is_file(),
+        "crawl must initialize crawler.redb"
+    );
+    assert!(
+        !crawl_only.join("chain.redb").exists(),
+        "crawl must not create chain.redb in a crawl-only directory"
+    );
+    assert!(
+        !crawl_only.join("blocks").exists(),
+        "crawl must not create blocks/ in a crawl-only directory"
+    );
+
+    // 2. When `chain.redb` is already exclusively locked by another process, `firodata crawl`
+    //    must warn and still succeed without masternode cross-referencing.
+    let locked_dir = guard.0.join("locked-chain");
+    let _held_store = ChainStore::open(&locked_dir, Network::Regtest, 8 * 1024 * 1024).unwrap();
+    let out_locked = Command::new(bin)
+        .args([
+            "--network",
+            "regtest",
+            "--data-dir",
+            locked_dir.to_str().unwrap(),
+            "crawl",
+            "--once",
+            "--no-tor",
+            "--skip-geo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_locked.status.success(),
+        "crawl must succeed even when chain.redb is locked: {}",
+        String::from_utf8_lossy(&out_locked.stderr)
+    );
+}

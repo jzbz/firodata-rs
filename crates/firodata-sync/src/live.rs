@@ -493,12 +493,39 @@ async fn select_and_connect_peer(
     }
 }
 
+/// Default interval between outbound `Ping` frames on live P2P listener sockets.
+const DEFAULT_LIVE_PING_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Runs a pool of long-lived P2P listeners that rotate across candidate peers on failure,
 /// avoid duplicate peer connections, and prioritize a `NODE_BLOOM` peer for initial mempool
 /// hydration via the P2P `mempool` command.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_live_peer_pool(
     cfg: LivePeerPoolConfig,
+    store: Arc<ChainStore>,
+    mempool: Arc<Mempool>,
+    broadcaster: Arc<TxBroadcaster>,
+    events_tx: broadcast::Sender<LiveEvent>,
+    tip_notify: watch::Sender<u64>,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_live_peer_pool_with_ping_interval(
+        cfg,
+        DEFAULT_LIVE_PING_INTERVAL,
+        store,
+        mempool,
+        broadcaster,
+        events_tx,
+        tip_notify,
+        shutdown,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_live_peer_pool_with_ping_interval(
+    cfg: LivePeerPoolConfig,
+    ping_period: Duration,
     store: Arc<ChainStore>,
     mempool: Arc<Mempool>,
     broadcaster: Arc<TxBroadcaster>,
@@ -524,6 +551,7 @@ pub async fn run_live_peer_pool(
             worker_id,
             worker_candidates,
             cfg.clone(),
+            ping_period,
             worker_id == 0,
             Arc::clone(&active_peers),
             Arc::clone(&store),
@@ -563,6 +591,7 @@ pub async fn run_live_peer(
         0,
         vec![addr],
         cfg,
+        DEFAULT_LIVE_PING_INTERVAL,
         false,
         active_peers,
         store,
@@ -580,6 +609,7 @@ async fn run_live_peer_worker(
     worker_id: usize,
     mut candidates: Vec<SocketAddr>,
     cfg: LivePeerPoolConfig,
+    ping_period: Duration,
     prefer_bloom: bool,
     active_peers: Arc<StdMutex<HashSet<SocketAddr>>>,
     store: Arc<ChainStore>,
@@ -667,10 +697,14 @@ async fn run_live_peer_worker(
             session_ok = false;
         }
 
-        // Use a short read timeout so we can multiplex broadcast announcements and shutdown cleanly.
-        peer.set_timeout(Duration::from_secs(3));
+        // Use a short read timeout so we can multiplex broadcast announcements, Ping liveness
+        // checks, and shutdown cleanly.
+        let ping_period = ping_period.max(Duration::from_millis(10));
+        let liveness_deadline = ping_period.saturating_mul(2);
+        peer.set_timeout(ping_period.min(Duration::from_secs(3)));
         let mut ping_nonce: u64 = 1;
-        let mut ticks_since_ping = 0u32;
+        let mut last_rx = Instant::now();
+        let mut last_ping_sent = Instant::now();
         let mut last_tip_notify: Option<Instant> = None;
         let mut bls_window_start = Instant::now();
         let mut bls_checks_in_window = 0u32;
@@ -700,186 +734,211 @@ async fn run_live_peer_worker(
                 res = peer.recv() => res,
             };
             match recv_res {
-                Ok(NetworkMessage::Ping(n)) => {
-                    if peer.send(&NetworkMessage::Pong(n)).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(NetworkMessage::Inv(items)) => {
-                    let mut to_fetch = Vec::new();
-                    let mut seen_txs: HashSet<Txid> = HashSet::new();
-                    let mut seen_locks: HashSet<(u32, [u8; 32])> = HashSet::new();
-                    let mut tx_candidates: Vec<(Inventory, Txid)> = Vec::new();
-                    let mut saw_block = false;
-                    for item in items.into_iter().take(MAX_INV_ITEMS_PER_MSG) {
-                        match item.inv_type {
-                            InvType::Tx | InvType::WitnessTx | InvType::DandelionTx => {
-                                let txid = Txid::from_bytes(item.hash.to_bytes());
-                                if seen_txs.insert(txid) {
-                                    tx_candidates.push((item, txid));
-                                }
+                Ok(msg) => {
+                    last_rx = Instant::now();
+                    last_ping_sent = last_rx;
+                    match msg {
+                        NetworkMessage::Ping(n) => {
+                            if peer.send(&NetworkMessage::Pong(n)).await.is_err() {
+                                break;
                             }
-                            InvType::ChainLockSig | InvType::InstantSendLock => {
-                                if seen_locks.len() < MAX_INV_LOCKS_PER_MSG
-                                    && seen_locks
-                                        .insert((item.inv_type.to_u32(), item.hash.to_bytes()))
-                                {
-                                    to_fetch.push(item);
-                                }
-                            }
-                            InvType::Block | InvType::WitnessBlock => {
-                                saw_block = true;
-                            }
-                            _ => {}
                         }
-                    }
-                    if !tx_candidates.is_empty() {
-                        let all_txids: Vec<Txid> =
-                            tx_candidates.iter().map(|(_, id)| *id).collect();
-                        let unknown_set: HashSet<Txid> =
-                            mempool.filter_unknown(&all_txids).into_iter().collect();
-                        let unknown_items: Vec<(Inventory, Txid)> = tx_candidates
-                            .into_iter()
-                            .filter(|(_, id)| unknown_set.contains(id))
-                            .collect();
-                        if !unknown_items.is_empty() {
-                            let unknown_ids: Vec<Txid> =
-                                unknown_items.iter().map(|(_, id)| *id).collect();
-                            if let Ok(exists) = store.has_txs(&unknown_ids) {
-                                for ((item, _), already_confirmed) in
-                                    unknown_items.into_iter().zip(exists)
-                                {
-                                    if !already_confirmed {
-                                        to_fetch.push(item);
+                        NetworkMessage::Inv(items) => {
+                            let mut to_fetch = Vec::new();
+                            let mut seen_txs: HashSet<Txid> = HashSet::new();
+                            let mut seen_locks: HashSet<(u32, [u8; 32])> = HashSet::new();
+                            let mut tx_candidates: Vec<(Inventory, Txid)> = Vec::new();
+                            let mut saw_block = false;
+                            for item in items.into_iter().take(MAX_INV_ITEMS_PER_MSG) {
+                                match item.inv_type {
+                                    InvType::Tx | InvType::WitnessTx | InvType::DandelionTx => {
+                                        let txid = Txid::from_bytes(item.hash.to_bytes());
+                                        if seen_txs.insert(txid) {
+                                            tx_candidates.push((item, txid));
+                                        }
+                                    }
+                                    InvType::ChainLockSig | InvType::InstantSendLock => {
+                                        if seen_locks.len() < MAX_INV_LOCKS_PER_MSG
+                                            && seen_locks.insert((
+                                                item.inv_type.to_u32(),
+                                                item.hash.to_bytes(),
+                                            ))
+                                        {
+                                            to_fetch.push(item);
+                                        }
+                                    }
+                                    InvType::Block | InvType::WitnessBlock => {
+                                        saw_block = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !tx_candidates.is_empty() {
+                                let all_txids: Vec<Txid> =
+                                    tx_candidates.iter().map(|(_, id)| *id).collect();
+                                let unknown_set: HashSet<Txid> =
+                                    mempool.filter_unknown(&all_txids).into_iter().collect();
+                                let unknown_items: Vec<(Inventory, Txid)> = tx_candidates
+                                    .into_iter()
+                                    .filter(|(_, id)| unknown_set.contains(id))
+                                    .collect();
+                                if !unknown_items.is_empty() {
+                                    let unknown_ids: Vec<Txid> =
+                                        unknown_items.iter().map(|(_, id)| *id).collect();
+                                    if let Ok(exists) = store.has_txs(&unknown_ids) {
+                                        for ((item, _), already_confirmed) in
+                                            unknown_items.into_iter().zip(exists)
+                                        {
+                                            if !already_confirmed {
+                                                to_fetch.push(item);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if saw_block
+                                && last_tip_notify
+                                    .is_none_or(|t| t.elapsed() >= TIP_NOTIFY_MIN_INTERVAL)
+                            {
+                                last_tip_notify = Some(Instant::now());
+                                tip_notify.send_modify(|v| *v = v.wrapping_add(1));
+                            }
+                            if !to_fetch.is_empty() && peer.request_data(to_fetch).await.is_err() {
+                                break;
+                            }
+                        }
+                        NetworkMessage::Headers(h) if !h.headers.is_empty() => {
+                            if last_tip_notify
+                                .is_none_or(|t| t.elapsed() >= TIP_NOTIFY_MIN_INTERVAL)
+                            {
+                                last_tip_notify = Some(Instant::now());
+                                tip_notify.send_modify(|v| *v = v.wrapping_add(1));
+                            }
+                        }
+                        NetworkMessage::Tx(tx) | NetworkMessage::DandelionTx(tx) => {
+                            if let Some(summary) = mempool.insert_tx(tx, &store) {
+                                let _ = events_tx.send(LiveEvent::MempoolTx(summary));
+                            }
+                        }
+                        NetworkMessage::ChainLockSig(clsig) => {
+                            if bls_window_start.elapsed() >= BLS_BUDGET_WINDOW {
+                                bls_window_start = Instant::now();
+                                bls_checks_in_window = 0;
+                                invalid_bls_in_window = 0;
+                            }
+                            if bls_checks_in_window >= MAX_BLS_CHECKS_PER_WINDOW {
+                                debug!(
+                                    "live peer {addr} exceeded BLS check budget; ignoring clsig"
+                                );
+                                continue;
+                            }
+                            bls_checks_in_window += 1;
+                            if let Ok(height) = u32::try_from(clsig.height) {
+                                let verified = quorum_cache.verify_clsig(&clsig, &store);
+                                debug!(
+                                    "received clsig height={height} hash={} verified={verified}",
+                                    clsig.block_hash
+                                );
+                                if verified {
+                                    let _ = store.mark_chainlocked(height, &clsig.block_hash);
+                                    let _ = events_tx.send(LiveEvent::ChainLock {
+                                        height,
+                                        hash: clsig.block_hash.to_string(),
+                                        verified: true,
+                                    });
+                                } else {
+                                    invalid_bls_in_window += 1;
+                                    if invalid_bls_in_window > MAX_INVALID_BLS_PER_WINDOW {
+                                        warn!(
+                                            "live peer {addr} sent too many invalid BLS lock signatures; disconnecting"
+                                        );
+                                        break;
                                     }
                                 }
                             }
                         }
-                    }
-                    if saw_block
-                        && last_tip_notify.is_none_or(|t| t.elapsed() >= TIP_NOTIFY_MIN_INTERVAL)
-                    {
-                        last_tip_notify = Some(Instant::now());
-                        tip_notify.send_modify(|v| *v = v.wrapping_add(1));
-                    }
-                    if !to_fetch.is_empty() && peer.request_data(to_fetch).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(NetworkMessage::Headers(h)) if !h.headers.is_empty() => {
-                    if last_tip_notify.is_none_or(|t| t.elapsed() >= TIP_NOTIFY_MIN_INTERVAL) {
-                        last_tip_notify = Some(Instant::now());
-                        tip_notify.send_modify(|v| *v = v.wrapping_add(1));
-                    }
-                }
-                Ok(NetworkMessage::Tx(tx) | NetworkMessage::DandelionTx(tx)) => {
-                    if let Some(summary) = mempool.insert_tx(tx, &store) {
-                        let _ = events_tx.send(LiveEvent::MempoolTx(summary));
-                    }
-                }
-                Ok(NetworkMessage::ChainLockSig(clsig)) => {
-                    if bls_window_start.elapsed() >= BLS_BUDGET_WINDOW {
-                        bls_window_start = Instant::now();
-                        bls_checks_in_window = 0;
-                        invalid_bls_in_window = 0;
-                    }
-                    if bls_checks_in_window >= MAX_BLS_CHECKS_PER_WINDOW {
-                        debug!("live peer {addr} exceeded BLS check budget; ignoring clsig");
-                        continue;
-                    }
-                    bls_checks_in_window += 1;
-                    if let Ok(height) = u32::try_from(clsig.height) {
-                        let verified = quorum_cache.verify_clsig(&clsig, &store);
-                        debug!(
-                            "received clsig height={height} hash={} verified={verified}",
-                            clsig.block_hash
-                        );
-                        if verified {
-                            let _ = store.mark_chainlocked(height, &clsig.block_hash);
-                            let _ = events_tx.send(LiveEvent::ChainLock {
-                                height,
-                                hash: clsig.block_hash.to_string(),
-                                verified: true,
-                            });
-                        } else {
-                            invalid_bls_in_window += 1;
-                            if invalid_bls_in_window > MAX_INVALID_BLS_PER_WINDOW {
-                                warn!(
-                                    "live peer {addr} sent too many invalid BLS lock signatures; disconnecting"
-                                );
-                                break;
+                        NetworkMessage::InstantSendLock(islock) => {
+                            if bls_window_start.elapsed() >= BLS_BUDGET_WINDOW {
+                                bls_window_start = Instant::now();
+                                bls_checks_in_window = 0;
+                                invalid_bls_in_window = 0;
                             }
-                        }
-                    }
-                }
-                Ok(NetworkMessage::InstantSendLock(islock)) => {
-                    if bls_window_start.elapsed() >= BLS_BUDGET_WINDOW {
-                        bls_window_start = Instant::now();
-                        bls_checks_in_window = 0;
-                        invalid_bls_in_window = 0;
-                    }
-                    if bls_checks_in_window >= MAX_BLS_CHECKS_PER_WINDOW {
-                        debug!("live peer {addr} exceeded BLS check budget; ignoring islock");
-                        continue;
-                    }
-                    bls_checks_in_window += 1;
-                    let txid = islock.txid;
-                    let verified = quorum_cache.verify_islock(&islock, &store);
-                    debug!("received islock txid={txid} verified={verified}");
-                    if verified {
-                        let _ = mempool.mark_islock(txid);
-                        let _ = store.mark_tx_islocked(&txid);
-                        let _ = events_tx.send(LiveEvent::InstantSendLock {
-                            txid: txid.to_string(),
-                        });
-                    } else {
-                        invalid_bls_in_window += 1;
-                        if invalid_bls_in_window > MAX_INVALID_BLS_PER_WINDOW {
-                            warn!(
-                                "live peer {addr} sent too many invalid BLS lock signatures; disconnecting"
-                            );
-                            break;
-                        }
-                    }
-                }
-                Ok(NetworkMessage::GetData(items)) => {
-                    let mut seen_txids: HashSet<Txid> = HashSet::new();
-                    let mut served_count = 0usize;
-                    let mut served_bytes = 0usize;
-                    for item in items {
-                        if served_count >= MAX_GETDATA_TX_PER_MSG {
-                            break;
-                        }
-                        if matches!(item.inv_type, InvType::Tx | InvType::WitnessTx) {
-                            let txid = Txid::from_bytes(item.hash.to_bytes());
-                            if !seen_txids.insert(txid) {
+                            if bls_checks_in_window >= MAX_BLS_CHECKS_PER_WINDOW {
+                                debug!(
+                                    "live peer {addr} exceeded BLS check budget; ignoring islock"
+                                );
                                 continue;
                             }
-                            if let Some((tx, tx_bytes)) = broadcaster.get_queued_with_size(&txid) {
-                                if served_bytes.saturating_add(tx_bytes) > MAX_GETDATA_BYTES_PER_MSG
-                                {
-                                    break;
-                                }
-                                served_count += 1;
-                                served_bytes = served_bytes.saturating_add(tx_bytes);
-                                if peer.send(&NetworkMessage::Tx((*tx).clone())).await.is_err() {
+                            bls_checks_in_window += 1;
+                            let txid = islock.txid;
+                            let verified = quorum_cache.verify_islock(&islock, &store);
+                            debug!("received islock txid={txid} verified={verified}");
+                            if verified {
+                                let _ = mempool.mark_islock(txid);
+                                let _ = store.mark_tx_islocked(&txid);
+                                let _ = events_tx.send(LiveEvent::InstantSendLock {
+                                    txid: txid.to_string(),
+                                });
+                            } else {
+                                invalid_bls_in_window += 1;
+                                if invalid_bls_in_window > MAX_INVALID_BLS_PER_WINDOW {
+                                    warn!(
+                                        "live peer {addr} sent too many invalid BLS lock signatures; disconnecting"
+                                    );
                                     break;
                                 }
                             }
                         }
+                        NetworkMessage::GetData(items) => {
+                            let mut seen_txids: HashSet<Txid> = HashSet::new();
+                            let mut served_count = 0usize;
+                            let mut served_bytes = 0usize;
+                            for item in items {
+                                if served_count >= MAX_GETDATA_TX_PER_MSG {
+                                    break;
+                                }
+                                if matches!(item.inv_type, InvType::Tx | InvType::WitnessTx) {
+                                    let txid = Txid::from_bytes(item.hash.to_bytes());
+                                    if !seen_txids.insert(txid) {
+                                        continue;
+                                    }
+                                    if let Some((tx, tx_bytes)) =
+                                        broadcaster.get_queued_with_size(&txid)
+                                    {
+                                        if served_bytes.saturating_add(tx_bytes)
+                                            > MAX_GETDATA_BYTES_PER_MSG
+                                        {
+                                            break;
+                                        }
+                                        served_count += 1;
+                                        served_bytes = served_bytes.saturating_add(tx_bytes);
+                                        if peer
+                                            .send(&NetworkMessage::Tx((*tx).clone()))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        NetworkMessage::Reject(r) => {
+                            warn!(
+                                "live peer {addr} sent reject for {} ({}): {}",
+                                r.message, r.code, r.reason
+                            );
+                        }
+                        _ => {}
                     }
                 }
-                Ok(NetworkMessage::Reject(r)) => {
-                    warn!(
-                        "live peer {addr} sent reject for {} ({}): {}",
-                        r.message, r.code, r.reason
-                    );
-                }
-                Ok(_) => {}
                 Err(firo::p2p::P2pError::Timeout) => {
-                    ticks_since_ping += 1;
-                    if ticks_since_ping >= 20 {
-                        ticks_since_ping = 0;
+                    if last_rx.elapsed() >= liveness_deadline {
+                        debug!("live peer {addr} ping timed out without inbound frames; rotating");
+                        break;
+                    }
+                    if last_ping_sent.elapsed() >= ping_period {
+                        last_ping_sent = Instant::now();
                         ping_nonce = ping_nonce.wrapping_add(1);
                         if peer.send(&NetworkMessage::Ping(ping_nonce)).await.is_err() {
                             break;
@@ -1539,5 +1598,105 @@ mod tests {
             "oldest tx should be evicted"
         );
         assert!(guard.map.contains_key(txids.last().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn live_peer_rotates_away_from_silent_peer_on_ping_timeout() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Peer 1 completes handshake then ignores every Ping indefinitely.
+        let silent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent_listener.local_addr().unwrap();
+        let silent_connected = Arc::new(AtomicBool::new(false));
+        let silent_flag = Arc::clone(&silent_connected);
+        tokio::spawn(async move {
+            let Ok((sock, _)) = silent_listener.accept().await else {
+                return;
+            };
+            let mut peer =
+                PeerConnection::from_stream(sock, Network::Regtest, Duration::from_secs(5));
+            let Ok(NetworkMessage::Version(mut v)) = peer.recv().await else {
+                return;
+            };
+            v.services = ServiceFlags::NETWORK;
+            v.nonce = v.nonce.wrapping_add(1);
+            if peer.send(&NetworkMessage::Version(v)).await.is_err()
+                || peer.send(&NetworkMessage::Verack).await.is_err()
+            {
+                return;
+            }
+            let _ = peer.recv().await; // Verack
+            silent_flag.store(true, Ordering::SeqCst);
+            // Hold socket open silently without replying to Pings.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        // Peer 2 is healthy and should receive the rotated connection promptly.
+        let healthy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy_addr = healthy_listener.local_addr().unwrap();
+        let (healthy_tx, healthy_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((sock, _)) = healthy_listener.accept().await else {
+                return;
+            };
+            let mut peer =
+                PeerConnection::from_stream(sock, Network::Regtest, Duration::from_secs(5));
+            let Ok(NetworkMessage::Version(mut v)) = peer.recv().await else {
+                return;
+            };
+            v.services = ServiceFlags::NETWORK;
+            v.nonce = v.nonce.wrapping_add(2);
+            if peer.send(&NetworkMessage::Version(v)).await.is_err()
+                || peer.send(&NetworkMessage::Verack).await.is_err()
+            {
+                return;
+            }
+            let _ = peer.recv().await; // Verack
+            let _ = healthy_tx.send(());
+            while let Ok(msg) = peer.recv().await {
+                if let NetworkMessage::Ping(n) = msg
+                    && peer.send(&NetworkMessage::Pong(n)).await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap());
+        let cfg = LivePeerPoolConfig {
+            peer_count: 1,
+            explicit_peers: vec![silent_addr, healthy_addr],
+            discover_dns: false,
+            connect_timeout: Duration::from_secs(5),
+            max_bloom_probes: 1,
+        };
+        let (events_tx, _) = broadcast::channel(8);
+        let (tip_tx, _) = watch::channel(0u64);
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let pool = tokio::spawn(run_live_peer_pool_with_ping_interval(
+            cfg,
+            Duration::from_millis(80),
+            store,
+            Arc::new(Mempool::new()),
+            Arc::new(TxBroadcaster::new()),
+            events_tx,
+            tip_tx,
+            stop_rx,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), healthy_rx)
+            .await
+            .expect("live worker must rotate from silent peer to healthy peer after ping timeout")
+            .expect("healthy peer channel closed");
+        assert!(
+            silent_connected.load(Ordering::SeqCst),
+            "worker should have connected to silent peer first"
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pool).await;
     }
 }

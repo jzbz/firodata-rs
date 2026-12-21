@@ -226,32 +226,33 @@ async fn main() {
         ensure_open_files_limit();
     }
 
-    if !matches!(cli.command, Command::Status) {
-        info!(
-            "opening blockchain database at {} (cache={} MiB)",
-            cli.data_dir.display(),
-            cli.cache_mb
-        );
-    }
-
-    let store = match ChainStore::open(&cli.data_dir, cli.network, cache_bytes) {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            error!(
-                "failed opening ChainStore at {}: {e}",
-                cli.data_dir.display()
+    let open_chain_store = |log_open: bool, run_backfill: bool| -> Arc<ChainStore> {
+        if log_open {
+            info!(
+                "opening blockchain database at {} (cache={} MiB)",
+                cli.data_dir.display(),
+                cli.cache_mb
             );
-            std::process::exit(1);
         }
+        let store = match ChainStore::open(&cli.data_dir, cli.network, cache_bytes) {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                error!(
+                    "failed opening ChainStore at {}: {e}",
+                    cli.data_dir.display()
+                );
+                std::process::exit(1);
+            }
+        };
+        if run_backfill {
+            match store.backfill_spark_names() {
+                Ok(0) => {}
+                Ok(n) => info!("backfilled {n} Spark Name update(s) from indexed Spark blocks"),
+                Err(e) => error!("failed backfilling Spark Names: {e}"),
+            }
+        }
+        store
     };
-
-    if !matches!(cli.command, Command::Status | Command::Rollback { .. }) {
-        match store.backfill_spark_names() {
-            Ok(0) => {}
-            Ok(n) => info!("backfilled {n} Spark Name update(s) from indexed Spark blocks"),
-            Err(e) => error!("failed backfilling Spark Names: {e}"),
-        }
-    }
 
     match cli.command {
         Command::Serve {
@@ -272,6 +273,7 @@ async fn main() {
             broadcast_rps,
             broadcast_burst,
         } => {
+            let store = open_chain_store(true, true);
             let crawler_store = match CrawlerStore::open(&cli.data_dir) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
@@ -456,50 +458,54 @@ async fn main() {
                 );
             }
         }
-        Command::Status => match store.chain_summary() {
-            Ok(s) => {
-                let crawled_count = if cli.data_dir.join("crawler.redb").is_file() {
-                    CrawlerStore::open(&cli.data_dir)
-                        .ok()
-                        .and_then(|c| c.load_nodes().ok())
-                        .map_or(0, |v| v.len())
-                } else {
-                    0
-                };
-                println!("network:        {}", cli.network);
-                println!(
-                    "headers:        {} ({})",
-                    s.header_height
-                        .map_or_else(|| "none".into(), |h| h.to_string()),
-                    BlockHash::from_bytes(s.header_hash)
-                );
-                println!(
-                    "indexed:        {} ({})",
-                    s.indexed_height
-                        .map_or_else(|| "none".into(), |h| h.to_string()),
-                    BlockHash::from_bytes(s.indexed_hash)
-                );
-                println!("total_txs:      {}", s.total_txs);
-                println!("total_issued:   {}", Amount::from_sat(s.total_issued_sat));
-                println!(
-                    "spark:          {} mints / {} spends",
-                    s.total_spark_mints, s.total_spark_spends
-                );
-                println!(
-                    "masternodes:    {}/{} valid (at height {})",
-                    s.mn_valid,
-                    s.mn_total,
-                    s.mn_list_height
-                        .map_or_else(|| "none".into(), |h| h.to_string())
-                );
-                println!("crawled_nodes:  {crawled_count}");
+        Command::Status => {
+            let store = open_chain_store(false, false);
+            match store.chain_summary() {
+                Ok(s) => {
+                    let crawled_count = if cli.data_dir.join("crawler.redb").is_file() {
+                        CrawlerStore::open(&cli.data_dir)
+                            .ok()
+                            .and_then(|c| c.load_nodes().ok())
+                            .map_or(0, |v| v.len())
+                    } else {
+                        0
+                    };
+                    println!("network:        {}", cli.network);
+                    println!(
+                        "headers:        {} ({})",
+                        s.header_height
+                            .map_or_else(|| "none".into(), |h| h.to_string()),
+                        BlockHash::from_bytes(s.header_hash)
+                    );
+                    println!(
+                        "indexed:        {} ({})",
+                        s.indexed_height
+                            .map_or_else(|| "none".into(), |h| h.to_string()),
+                        BlockHash::from_bytes(s.indexed_hash)
+                    );
+                    println!("total_txs:      {}", s.total_txs);
+                    println!("total_issued:   {}", Amount::from_sat(s.total_issued_sat));
+                    println!(
+                        "spark:          {} mints / {} spends",
+                        s.total_spark_mints, s.total_spark_spends
+                    );
+                    println!(
+                        "masternodes:    {}/{} valid (at height {})",
+                        s.mn_valid,
+                        s.mn_total,
+                        s.mn_list_height
+                            .map_or_else(|| "none".into(), |h| h.to_string())
+                    );
+                    println!("crawled_nodes:  {crawled_count}");
+                }
+                Err(e) => {
+                    error!("failed reading chain summary: {e}");
+                    std::process::exit(1);
+                }
             }
-            Err(e) => {
-                error!("failed reading chain summary: {e}");
-                std::process::exit(1);
-            }
-        },
+        }
         Command::Rollback { to_height } => {
+            let store = open_chain_store(true, false);
             let before = match store.chain_summary() {
                 Ok(s) => s,
                 Err(e) => {
@@ -547,6 +553,7 @@ async fn main() {
             headers_only,
             once,
         } => {
+            let store = open_chain_store(true, true);
             let mut cfg = SyncConfig::for_network(cli.network);
             cfg.connect_peers = connect_peers;
             cfg.max_height = max_height;
@@ -602,6 +609,26 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
+            // Only open `chain.redb` for Masternode cross-referencing if it already exists
+            // and is not locked by another `firodata` process, so standalone `crawl` never
+            // creates stray chain files or fails when `serve`/`sync` is running.
+            let chain_store = if cli.data_dir.join("chain.redb").is_file() {
+                match ChainStore::open(
+                    &cli.data_dir,
+                    cli.network,
+                    cache_bytes.min(64 * 1024 * 1024),
+                ) {
+                    Ok(s) => Some(Arc::new(s)),
+                    Err(e) => {
+                        warn!(
+                            "chain.redb unavailable ({e}); crawling without masternode cross-reference"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let mut cfg = CrawlerConfig::for_network(cli.network);
             cfg.max_concurrent_clearnet = concurrency.max(1);
             cfg.max_probes_per_cycle = max_probes;
@@ -612,7 +639,7 @@ async fn main() {
             cfg.skip_geo = skip_geo;
 
             let (crawler, _snap) =
-                match NetworkCrawler::new(cfg, crawler_store, Some(Arc::clone(&store))) {
+                match NetworkCrawler::new(cfg, crawler_store, chain_store.clone()) {
                     Ok(pair) => pair,
                     Err(e) => {
                         error!("failed initializing NetworkCrawler: {e}");
@@ -650,7 +677,7 @@ async fn main() {
                 crawler.run_forever(shutdown_rx).await;
             }
             drop(crawler);
-            drop(store);
+            drop(chain_store);
             info!("databases flushed and closed cleanly");
         }
     }

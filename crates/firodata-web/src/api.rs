@@ -84,7 +84,7 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
 pub async fn api_status(State(state): State<AppState>) -> Response {
     let summary = state.store.chain_summary().unwrap_or_default();
     let sync = state.sync_status.load();
-    let mp = state.mempool.snapshot();
+    let (mempool_txs, mempool_bytes) = state.mempool.stats();
     let net = state.crawler_snap.load();
 
     let code = if summary.indexed_height.is_some() || net.summary.total_reachable > 0 {
@@ -109,8 +109,8 @@ pub async fn api_status(State(state): State<AppState>) -> Response {
             "spark_spends": summary.total_spark_spends,
             "masternodes_valid": summary.mn_valid,
             "masternodes_total": summary.mn_total,
-            "mempool_txs": mp.tx_count,
-            "mempool_bytes": mp.total_bytes,
+            "mempool_txs": mempool_txs,
+            "mempool_bytes": mempool_bytes,
             "reachable_nodes": net.summary.total_reachable,
             "discovered_nodes": net.summary.total_discovered,
         })),

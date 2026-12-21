@@ -41,6 +41,35 @@ pub fn is_routable_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Collapses IPv6 addresses to their `/64` prefix and unwraps IPv4-mapped IPv6
+/// addresses so callers apply consistent per-host/per-subnet limits.
+#[inline]
+pub fn normalize_ip_subnet(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                let prefix = u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
+                IpAddr::V6(Ipv6Addr::from(prefix))
+            }
+        }
+    }
+}
+
+/// Strips control characters, trims surrounding whitespace, and bounds `s` to at most
+/// `max_chars` Unicode scalar values for untrusted P2P or geolocation strings.
+pub fn sanitize_peer_str(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
 fn is_routable_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     if ip.is_private()
@@ -1163,5 +1192,160 @@ mod tests {
             reopened.get_addr_summary(&bob_key).unwrap(),
             direct_store.get_addr_summary(&bob_key).unwrap()
         );
+    }
+
+    #[test]
+    fn rollback_refreshes_chart_daily_last_bits_on_surviving_days() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x55; 20]), Network::Mainnet);
+        let genesis = Block::genesis(Network::Mainnet);
+
+        // Day A (height 1 & 2) with distinct bits, then Day B (height 3), then a non-monotonic
+        // timestamp back on Day A (height 4) so rolling back to height 2 exercises both tip-day
+        // and earlier-day refresh paths.
+        let day_a = 1_750_000_000u32;
+        let day_b = day_a + 86_400;
+
+        let mut blk1 = make_block(
+            &genesis,
+            day_a,
+            vec![make_coinbase(1, alice.script_pubkey(), 50_0000_0000)],
+        );
+        blk1.header.bits = 0x1d00_ffff;
+
+        let mut blk2 = make_block(
+            &blk1,
+            day_a + 300,
+            vec![make_coinbase(2, alice.script_pubkey(), 50_0000_0000)],
+        );
+        blk2.header.bits = 0x1c00_abcd;
+
+        let mut blk3 = make_block(
+            &blk2,
+            day_b,
+            vec![make_coinbase(3, alice.script_pubkey(), 50_0000_0000)],
+        );
+        blk3.header.bits = 0x1b00_1234;
+
+        let mut blk4 = make_block(
+            &blk3,
+            day_a + 600,
+            vec![make_coinbase(4, alice.script_pubkey(), 50_0000_0000)],
+        );
+        blk4.header.bits = 0x1a00_9999;
+
+        store
+            .connect_blocks_batch(&[
+                (0, &genesis),
+                (1, &blk1),
+                (2, &blk2),
+                (3, &blk3),
+                (4, &blk4),
+            ])
+            .unwrap();
+
+        let day_a_key = day_a / 86_400;
+        let day_b_key = day_b / 86_400;
+        let before = store.list_daily_stats().unwrap();
+        assert_eq!(
+            before
+                .iter()
+                .find(|(d, _)| *d == day_a_key)
+                .unwrap()
+                .1
+                .last_bits,
+            0x1a00_9999
+        );
+
+        // Roll back block 4 -> tip is height 3 (Day B), while Day A survives with block 2 as latest.
+        store.rollback_to_height(3).unwrap();
+        let after_3 = store.list_daily_stats().unwrap();
+        assert_eq!(
+            after_3
+                .iter()
+                .find(|(d, _)| *d == day_a_key)
+                .unwrap()
+                .1
+                .last_bits,
+            0x1c00_abcd,
+            "surviving earlier UTC day must refresh last_bits on non-monotonic rollback"
+        );
+        assert_eq!(
+            after_3
+                .iter()
+                .find(|(d, _)| *d == day_b_key)
+                .unwrap()
+                .1
+                .last_bits,
+            0x1b00_1234
+        );
+
+        // Roll back to height 1 -> Day B is deleted and Day A reverts to block 1's bits.
+        store.rollback_to_height(1).unwrap();
+        let after_1 = store.list_daily_stats().unwrap();
+        assert!(
+            after_1.iter().all(|(d, _)| *d != day_b_key),
+            "empty rolled-back UTC day must be removed"
+        );
+        assert_eq!(
+            after_1
+                .iter()
+                .find(|(d, _)| *d == day_a_key)
+                .unwrap()
+                .1
+                .last_bits,
+            0x1d00_ffff,
+            "surviving tip UTC day must refresh last_bits to new tip's bits"
+        );
+    }
+
+    #[test]
+    fn normalize_ip_subnet_and_sanitize_peer_str_behave_consistently() {
+        let mapped = IpAddr::V6("::ffff:95.179.153.189".parse().unwrap());
+        assert_eq!(
+            normalize_ip_subnet(mapped),
+            IpAddr::V4(Ipv4Addr::new(95, 179, 153, 189))
+        );
+        let v6_a = IpAddr::V6("2001:db8:1111:2222::1".parse().unwrap());
+        let v6_b = IpAddr::V6("2001:db8:1111:2222:abcd::99".parse().unwrap());
+        assert_eq!(normalize_ip_subnet(v6_a), normalize_ip_subnet(v6_b));
+        assert_eq!(
+            sanitize_peer_str("  \x00Hello\r\nWorld\x1f  ", 8),
+            "HelloWor"
+        );
+    }
+
+    #[test]
+    fn crawler_store_save_nodes_replaces_existing_rows() {
+        let dir = tempdir().unwrap();
+        let cs = CrawlerStore::open(dir.path()).unwrap();
+        let make_node = |key: &str, host: &str| CrawledNode {
+            key: key.into(),
+            host: host.into(),
+            port: 8168,
+            net_type: "ipv4".into(),
+            user_agent: "/Firo:0.14.14/".into(),
+            protocol_version: 90032,
+            services: 1,
+            start_height: 1_000_000,
+            latency_ms: 25,
+            is_masternode: false,
+            first_seen: 100,
+            last_seen: 100,
+            last_success: 100,
+        };
+        cs.save_nodes(&[
+            make_node("1.1.1.1:8168", "1.1.1.1"),
+            make_node("2.2.2.2:8168", "2.2.2.2"),
+        ])
+        .unwrap();
+        assert_eq!(cs.load_nodes().unwrap().len(), 2);
+
+        cs.save_nodes(&[make_node("3.3.3.3:8168", "3.3.3.3")])
+            .unwrap();
+        let loaded = cs.load_nodes().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].key, "3.3.3.3:8168");
     }
 }

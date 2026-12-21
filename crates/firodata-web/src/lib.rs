@@ -6,6 +6,7 @@ pub mod pages;
 pub mod ratelimit;
 pub mod state;
 
+use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderName, HeaderValue, header};
 use axum::routing::{get, post};
 use axum::{Extension, Router, middleware};
@@ -14,6 +15,19 @@ use tower_http::set_header::SetResponseHeaderLayer;
 
 pub use ratelimit::{RateLimitConfig, RateLimiter};
 pub use state::{AppState, Chrome};
+
+/// Route-scoped HTTP body ceiling for `POST /api/v1/tools/decode`: 8 MiB hex
+/// (4 MiB raw tx) plus 64 KiB JSON envelope headroom so valid >1 MiB decodes
+/// reach `api_tool_decode` and slightly oversized payloads receive a structured
+/// JSON 413 error while all other routes keep Axum's 2 MiB default.
+const DECODE_TX_ROUTE_BODY_LIMIT: usize = 8 * 1024 * 1024 + 64 * 1024;
+
+/// Route-scoped HTTP body ceiling for `POST /api/v1/tools/broadcast`: 2 MiB hex
+/// (`MAX_BROADCAST_TX_BYTES * 2`) plus 64 KiB JSON envelope headroom so full 1 MiB
+/// transactions reach `api_tool_broadcast` and slightly oversized payloads receive
+/// a structured JSON 413 error.
+const BROADCAST_TX_ROUTE_BODY_LIMIT: usize =
+    firodata_sync::live::MAX_BROADCAST_TX_BYTES * 2 + 64 * 1024;
 
 /// Builds the complete `firodata-rs` Axum [`Router`] with default rate limiting,
 /// CSP/security headers, and gzip compression.
@@ -62,8 +76,15 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/api/v1/map/summary", get(api::api_map_summary))
         .route("/api/v1/map/nodes", get(api::api_map_nodes))
         .route("/api/v1/charts", get(api::api_charts))
-        .route("/api/v1/tools/decode", post(api::api_tool_decode))
-        .route("/api/v1/tools/broadcast", post(api::api_tool_broadcast))
+        .route(
+            "/api/v1/tools/decode",
+            post(api::api_tool_decode).layer(DefaultBodyLimit::max(DECODE_TX_ROUTE_BODY_LIMIT)),
+        )
+        .route(
+            "/api/v1/tools/broadcast",
+            post(api::api_tool_broadcast)
+                .layer(DefaultBodyLimit::max(BROADCAST_TX_ROUTE_BODY_LIMIT)),
+        )
         .route("/api/v1/tools/verify-message", post(api::api_tool_verify_message))
         // Live WebSocket feed
         .route("/ws", get(api::ws_handler))
@@ -1301,10 +1322,11 @@ mod tests {
         let parsed2: Vec<serde_json::Value> = serde_json::from_slice(&body_nodes2).unwrap();
         assert_eq!(parsed2.len(), 0);
 
-        // 5. POST /api/v1/tools/broadcast rejects payloads exceeding 1 MiB before hex decoding.
+        // 5. POST /api/v1/tools/broadcast rejects payloads exceeding 1 MiB with structured JSON 413.
         let oversized_hex = "00".repeat(firodata_sync::live::MAX_BROADCAST_TX_BYTES + 1);
         let bcast_body = format!(r#"{{"hex":"{oversized_hex}"}}"#);
         let bcast_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1316,5 +1338,98 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bcast_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let bcast_err_body = axum::body::to_bytes(bcast_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let bcast_json: serde_json::Value = serde_json::from_slice(&bcast_err_body)
+            .expect("oversized broadcast within envelope headroom must return structured JSON 413");
+        assert!(
+            bcast_json["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("1 MiB")),
+            "unexpected broadcast 413 error payload: {bcast_json}"
+        );
+
+        // 6. POST /api/v1/tools/decode accepts raw transactions > 1 MiB (> 2 MiB hex body)
+        //    instead of hitting Axum's 2 MiB default limit, while non-raw-tx POST routes keep 2 MiB.
+        let big_tx = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(
+                OutPoint::new(firo::Txid::from_bytes([0x11; 32]), 0),
+                ScriptBuf::from_bytes(vec![0xaa; 1_100_000]),
+            )],
+            outputs: vec![TxOut::new(Amount::from_sat(1_000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let big_hex = hex::encode(firo::primitives::encoding::serialize(&big_tx));
+        assert!(
+            big_hex.len() > 2 * 1024 * 1024,
+            "encoded hex payload must exceed Axum's 2 MiB default body limit"
+        );
+        let decode_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tools/decode")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(r#"{{"hex":"{big_hex}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(decode_resp.status(), StatusCode::OK);
+        let decode_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(decode_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            decode_json["txid"].as_str(),
+            Some(big_tx.txid().to_string().as_str())
+        );
+
+        // Slightly over 4 MiB raw tx (> 8 MiB hex) still reaches handler for structured JSON 413.
+        let over_4mib_hex = "00".repeat(4 * 1024 * 1024 + 1);
+        let over_decode_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tools/decode")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(r#"{{"hex":"{over_4mib_hex}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(over_decode_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let over_decode_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(over_decode_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .expect("oversized decode within envelope headroom must return structured JSON 413");
+        assert!(over_decode_json["error"].as_str().is_some());
+
+        // Non-raw-tx POST routes retain Axum's 2 MiB DefaultBodyLimit.
+        let huge_msg = "a".repeat(2 * 1024 * 1024 + 1024);
+        let verify_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tools/verify-message")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"address":"a","signature":"b","message":"{huge_msg}"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(verify_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

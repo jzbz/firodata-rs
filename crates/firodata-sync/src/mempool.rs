@@ -97,6 +97,8 @@ struct MempoolInner {
     order: BTreeSet<(Reverse<u64>, [u8; 32], Txid)>,
     /// Recently observed `ISLOCK` txids (kept briefly even if `islock` arrives before `tx`).
     early_islocks: HashSet<Txid>,
+    /// Running aggregate serialized byte size across all entries in `entries`.
+    total_bytes: usize,
     generation: u64,
 }
 
@@ -121,6 +123,7 @@ impl Mempool {
                 entries: HashMap::new(),
                 order: BTreeSet::new(),
                 early_islocks: HashSet::new(),
+                total_bytes: 0,
                 generation: 0,
             }),
             generation: AtomicU64::new(0),
@@ -184,6 +187,19 @@ impl Mempool {
             }
         });
         built
+    }
+
+    /// Returns `(tx_count, total_bytes)` in O(1) without rebuilding the full [`MempoolSnapshot`].
+    pub fn stats(&self) -> (usize, usize) {
+        let target_gen = self.generation.load(Ordering::Acquire);
+        let cached = self.snap.load();
+        if cached.generation == target_gen {
+            return (cached.snapshot.tx_count, cached.snapshot.total_bytes);
+        }
+        self.inner.read().map_or(
+            (cached.snapshot.tx_count, cached.snapshot.total_bytes),
+            |g| (g.entries.len(), g.total_bytes),
+        )
     }
 
     /// Returns `true` if `txid` is already tracked in the mempool.
@@ -303,15 +319,33 @@ impl Mempool {
         if guard.entries.contains_key(&txid) {
             return None;
         }
+        // Re-check confirmation status under the write lock so a block commit +
+        // `evict_confirmed` racing between the pre-lock check and here cannot leave
+        // an already-confirmed transaction pinned in the mempool.
+        if store.get_tx_loc(&txid).ok().flatten().is_some() {
+            return None;
+        }
 
         let mut total_in_sat = confirmed_in_sat;
+        let mut missing_parents: Vec<(Txid, u32)> = Vec::new();
         for (prev_txid, prev_vout) in unconfirmed_inputs {
-            if let Some(parent) = guard.entries.get(&prev_txid)
-                && let Some(prev_out) = parent.tx.outputs.get(prev_vout as usize)
-            {
-                total_in_sat = total_in_sat
-                    .saturating_add(prev_out.value.to_sat())
-                    .min(max_money);
+            if let Some(parent) = guard.entries.get(&prev_txid) {
+                if let Some(prev_out) = parent.tx.outputs.get(prev_vout as usize) {
+                    total_in_sat = total_in_sat
+                        .saturating_add(prev_out.value.to_sat())
+                        .min(max_money);
+                }
+            } else {
+                missing_parents.push((prev_txid, prev_vout));
+            }
+        }
+        // If an unconfirmed parent confirmed and was evicted between the pre-lock
+        // UTXO lookup and acquiring the write lock, resolve its confirmed output value now.
+        if !missing_parents.is_empty()
+            && let Ok(rechecked) = store.get_utxos_batch(&missing_parents)
+        {
+            for utxo in rechecked.into_iter().flatten() {
+                total_in_sat = total_in_sat.saturating_add(utxo.value_sat).min(max_money);
             }
         }
 
@@ -336,13 +370,15 @@ impl Mempool {
         // Enforce hard memory cap in O(log N) by evicting the oldest entry if full.
         if guard.entries.len() >= MAX_MEMPOOL_TXS
             && let Some((_, _, oldest_key)) = guard.order.pop_last()
+            && let Some(evicted) = guard.entries.remove(&oldest_key)
         {
-            guard.entries.remove(&oldest_key);
+            guard.total_bytes = guard.total_bytes.saturating_sub(evicted.summary.size);
         }
 
         guard
             .order
             .insert((Reverse(first_seen), rev_txid_bytes(txid), txid));
+        guard.total_bytes = guard.total_bytes.saturating_add(size);
         guard.entries.insert(
             txid,
             MempoolEntry {
@@ -384,6 +420,7 @@ impl Mempool {
         let mut removed = 0usize;
         for &txid in txids {
             if let Some(entry) = guard.entries.remove(&txid) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(entry.summary.size);
                 guard.order.remove(&(
                     Reverse(entry.summary.first_seen),
                     rev_txid_bytes(txid),
@@ -411,7 +448,9 @@ impl Mempool {
                 break;
             }
             guard.order.pop_last();
-            guard.entries.remove(&txid);
+            if let Some(entry) = guard.entries.remove(&txid) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(entry.summary.size);
+            }
             removed += 1;
         }
         if removed > 0 {
@@ -556,6 +595,7 @@ mod tests {
                     is_locked: false,
                     first_seen: 1_750_000_000,
                 };
+                guard.total_bytes = guard.total_bytes.saturating_add(summary.size);
                 guard
                     .order
                     .insert((Reverse(summary.first_seen), rev_txid_bytes(txid), txid));
@@ -580,5 +620,139 @@ mod tests {
         assert_eq!(snap.tx_count, 2);
         assert_eq!(snap.total_fees_sat, u64::MAX);
         assert!(snap.txs[0].txid < snap.txs[1].txid);
+        assert_eq!(mp.stats(), (2, 400));
+    }
+
+    #[test]
+    fn mempool_stats_tracks_mutations_without_building_snapshot_and_rechecks_confirmed_tx() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x44; 20]), Network::Mainnet);
+        let genesis = Block::genesis(Network::Mainnet);
+        let mut sig = ScriptBuf::new();
+        sig.push_int(1);
+        let cb = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, sig)],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(10_0000_0000),
+                alice.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let cb_txid = cb.txid();
+        let (mr, _) = firo::primitives::block::compute_merkle_root(&[cb_txid]);
+        let blk1 = Block {
+            header: firo::BlockHeader {
+                version: 2,
+                prev_blockhash: genesis.block_hash(),
+                merkle_root: mr,
+                time: 1_420_000_000,
+                bits: 0x207f_ffff,
+                pow: firo::HeaderPow::Legacy { nonce: 1 },
+            },
+            transactions: vec![cb],
+        };
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+
+        let mp = Arc::new(Mempool::new());
+        let tx_a = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb_txid, 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(9_9998_0000),
+                alice.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let tx_a_id = tx_a.txid();
+        let tx_a_size = serialized_size(&tx_a);
+
+        // `stats()` must reflect the new tx immediately without forcing a snapshot rebuild.
+        assert!(mp.insert_tx(tx_a.clone(), &store).is_some());
+        assert_eq!(mp.stats(), (1, tx_a_size));
+        assert_eq!(
+            mp.snap.load().generation,
+            0,
+            "stats() must not force a full MempoolSnapshot rebuild"
+        );
+
+        // Hold the mempool write lock while a concurrent `insert_tx` waits after passing its
+        // pre-lock check, then confirm the tx in `store` before releasing the write lock.
+        let tx_b = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb_txid, 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(9_9997_0000),
+                alice.script_pubkey(),
+            )],
+            lock_time: 1,
+            extra_payload: Vec::new(),
+        };
+        let tx_b_id = tx_b.txid();
+        let mp_worker = Arc::clone(&mp);
+        let store_worker = Arc::clone(&store);
+
+        let guard = mp.inner.write().unwrap();
+        let handle = std::thread::spawn(move || mp_worker.insert_tx(tx_b, &store_worker));
+        // Give the worker a moment to finish pre-lock checks and block on `self.inner.write()`.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+
+        // Confirm `tx_b` in block 2 while the write lock is held.
+        let mut sig2 = ScriptBuf::new();
+        sig2.push_int(2);
+        let cb2 = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, sig2)],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(10_0000_0000),
+                alice.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let tx_b_confirm = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb_txid, 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(9_9997_0000),
+                alice.script_pubkey(),
+            )],
+            lock_time: 1,
+            extra_payload: Vec::new(),
+        };
+        let (mr2, _) = firo::primitives::block::compute_merkle_root(&[cb2.txid(), tx_b_id]);
+        let blk2 = Block {
+            header: firo::BlockHeader {
+                version: 2,
+                prev_blockhash: blk1.block_hash(),
+                merkle_root: mr2,
+                time: 1_420_000_150,
+                bits: 0x207f_ffff,
+                pow: firo::HeaderPow::Legacy { nonce: 2 },
+            },
+            transactions: vec![cb2, tx_b_confirm],
+        };
+        store.connect_blocks_batch(&[(2, &blk2)]).unwrap();
+        drop(guard);
+
+        assert!(
+            handle.join().unwrap().is_none(),
+            "tx confirmed while awaiting mempool write lock must be rejected under the lock"
+        );
+        assert!(!mp.contains(&tx_b_id));
+
+        assert_eq!(mp.evict_confirmed(&[tx_a_id]), 1);
+        assert_eq!(mp.stats(), (0, 0));
     }
 }

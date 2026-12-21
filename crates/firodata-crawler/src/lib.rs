@@ -35,6 +35,10 @@ pub use snapshot::{NetworkNode, NetworkSnapshot, NetworkSummary, RankedCount, bu
 const MAX_ONION_PER_PEER: usize = 64;
 /// Maximum Tor `.onion` endpoints probed per crawl cycle to prevent gossip amplification stalls.
 const MAX_ONION_PROBES_PER_CYCLE: usize = 256;
+/// Maximum tracked endpoints per clearnet host/IPv6 `/64` subnet or per `.onion` hostname.
+const MAX_ENDPOINTS_PER_SUBNET: usize = 4;
+/// Maximum newly discovered gossip endpoints admitted per crawl cycle.
+const MAX_NEW_CANDIDATES_PER_CYCLE: usize = 4_096;
 
 /// Configuration for [`NetworkCrawler`].
 #[derive(Debug, Clone)]
@@ -187,9 +191,25 @@ impl NetworkCrawler {
             .cloned()
             .collect();
         let mut geo_map = HashMap::new();
-        for n in &reachable {
-            if let Ok(Some(g)) = self.store.get_geo(&n.host) {
-                geo_map.insert(n.host.clone(), g);
+        if !self.cfg.skip_geo {
+            let now = unix_now();
+            if self.geo.uses_mmdb() {
+                for n in &reachable {
+                    if !geo_map.contains_key(&n.host)
+                        && let Ok(ip) = n.host.parse::<IpAddr>()
+                        && let Some(g) = self.geo.lookup_mmdb(ip, now)
+                    {
+                        geo_map.insert(n.host.clone(), g);
+                    }
+                }
+            } else {
+                for n in &reachable {
+                    if !geo_map.contains_key(&n.host)
+                        && let Ok(Some(g)) = self.store.get_geo(&n.host)
+                    {
+                        geo_map.insert(n.host.clone(), g);
+                    }
+                }
             }
         }
         let mut mn_endpoints = HashMap::new();
@@ -236,6 +256,23 @@ impl NetworkCrawler {
             .into_iter()
             .map(|n| (n.key.clone(), n))
             .collect();
+        let mut subnet_counts: HashMap<EndpointGroup, usize> =
+            HashMap::with_capacity(nodes.len() + 1);
+        for node in nodes.values() {
+            if (node.net_type == "ipv4" || node.net_type == "ipv6")
+                && let Some(subnet) = clearnet_subnet_key(&node.host)
+            {
+                *subnet_counts
+                    .entry(EndpointGroup::Clearnet(subnet))
+                    .or_insert(0) += 1;
+            } else if node.net_type == "onion" {
+                *subnet_counts
+                    .entry(EndpointGroup::OnionHost(node.host.clone()))
+                    .or_insert(0) += 1;
+                *subnet_counts.entry(EndpointGroup::TotalOnion).or_insert(0) += 1;
+            }
+        }
+        let mut new_candidates_this_cycle = 0usize;
 
         // 1. Seed from official DNS seeds.
         let default_port = self.cfg.network.default_p2p_port();
@@ -255,6 +292,7 @@ impl NetworkCrawler {
                     if is_routable_ip(sock.ip()) {
                         insert_candidate(
                             &mut nodes,
+                            &mut subnet_counts,
                             &DiscoveredAddr {
                                 host: sock.ip().to_string(),
                                 port: sock.port(),
@@ -288,6 +326,7 @@ impl NetworkCrawler {
                     mn_endpoints.insert(key.clone(), mn.is_valid);
                     insert_candidate(
                         &mut nodes,
+                        &mut subnet_counts,
                         &DiscoveredAddr {
                             host: sock.ip().to_string(),
                             port: sock.port(),
@@ -449,14 +488,24 @@ impl NetworkCrawler {
                             entry.last_success = probe_done_now;
                         }
                         for disc in outcome.discovered {
+                            if disc.net_type == "onion"
+                                && (self.onion.is_none() || disc.port != default_port)
+                            {
+                                continue;
+                            }
+                            if new_candidates_this_cycle >= MAX_NEW_CANDIDATES_PER_CYCLE {
+                                break;
+                            }
                             if insert_candidate(
                                 &mut nodes,
+                                &mut subnet_counts,
                                 &disc,
                                 probe_done_now,
                                 false,
                                 self.cfg.max_nodes,
                             ) {
                                 pass_discovered += 1;
+                                new_candidates_this_cycle += 1;
                             }
                         }
                     } else if nodes.get(&outcome.key).is_some_and(|n| n.last_success == 0) {
@@ -503,7 +552,8 @@ impl NetworkCrawler {
         });
 
         // 5. Persist node table to `crawler.redb`.
-        let all_nodes: Vec<CrawledNode> = nodes.values().cloned().collect();
+        let total_discovered = nodes.len();
+        let all_nodes: Vec<CrawledNode> = nodes.into_values().collect();
         if let Err(e) = self.store.save_nodes(&all_nodes) {
             warn!("failed saving crawled nodes to crawler.redb: {e}");
         }
@@ -530,7 +580,13 @@ impl NetworkCrawler {
                 .await
         };
 
-        let snapshot = build_snapshot(nodes.len(), &reachable, &geo_map, &mn_endpoints, finish_now);
+        let snapshot = build_snapshot(
+            total_discovered,
+            &reachable,
+            &geo_map,
+            &mn_endpoints,
+            finish_now,
+        );
         self.snap.store(Arc::new(snapshot.clone()));
         info!(
             "published network snapshot: {} reachable ({} v4, {} v6, {} onion, {} MNs), {} countries, {} ASNs",
@@ -729,8 +785,22 @@ async fn probe_node(
     }
 }
 
+fn clearnet_subnet_key(host: &str) -> Option<IpAddr> {
+    host.parse::<IpAddr>()
+        .ok()
+        .map(firodata_db::normalize_ip_subnet)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum EndpointGroup {
+    Clearnet(IpAddr),
+    OnionHost(String),
+    TotalOnion,
+}
+
 fn insert_candidate(
     map: &mut HashMap<String, CrawledNode>,
+    subnet_counts: &mut HashMap<EndpointGroup, usize>,
     addr: &DiscoveredAddr,
     now: u64,
     is_masternode: bool,
@@ -746,6 +816,33 @@ fn insert_candidate(
     }
     if map.len() >= max_nodes {
         return false;
+    }
+    if addr.net_type == "onion" {
+        let max_onion = (max_nodes / 5).max(1);
+        if subnet_counts
+            .get(&EndpointGroup::TotalOnion)
+            .copied()
+            .unwrap_or(0)
+            >= max_onion
+        {
+            return false;
+        }
+        let host_group = EndpointGroup::OnionHost(addr.host.clone());
+        if subnet_counts.get(&host_group).copied().unwrap_or(0) >= MAX_ENDPOINTS_PER_SUBNET {
+            return false;
+        }
+        *subnet_counts.entry(host_group).or_insert(0) += 1;
+        *subnet_counts.entry(EndpointGroup::TotalOnion).or_insert(0) += 1;
+    } else if (addr.net_type == "ipv4" || addr.net_type == "ipv6")
+        && let Some(subnet) = clearnet_subnet_key(&addr.host)
+    {
+        let group = EndpointGroup::Clearnet(subnet);
+        if !is_masternode
+            && subnet_counts.get(&group).copied().unwrap_or(0) >= MAX_ENDPOINTS_PER_SUBNET
+        {
+            return false;
+        }
+        *subnet_counts.entry(group).or_insert(0) += 1;
     }
     map.insert(
         key.clone(),
@@ -915,5 +1012,254 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), crawler.crawl_once(&rx))
             .await
             .expect("crawl_once must abort in-flight probes promptly on shutdown");
+    }
+
+    #[tokio::test]
+    async fn onion_gossip_cannot_exhaust_max_nodes_and_filters_disabled_or_non_default_ports() {
+        // 1. Per-host `.onion` port cap and total `.onion` table cap (`max_nodes / 5`).
+        let mut nodes = HashMap::new();
+        let mut subnet_counts = HashMap::new();
+        let max_nodes = 25usize; // max_onion = 5
+        let same_host = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion";
+        let mut same_host_added = 0usize;
+        for port in 8168u16..(8168 + 10) {
+            if insert_candidate(
+                &mut nodes,
+                &mut subnet_counts,
+                &DiscoveredAddr {
+                    host: same_host.into(),
+                    port,
+                    net_type: "onion",
+                },
+                100,
+                false,
+                max_nodes,
+            ) {
+                same_host_added += 1;
+            }
+        }
+        assert_eq!(
+            same_host_added, MAX_ENDPOINTS_PER_SUBNET,
+            "per-host .onion endpoints must cap at MAX_ENDPOINTS_PER_SUBNET"
+        );
+
+        let mut total_onion_added = same_host_added;
+        for i in 0u8..30 {
+            let host = format!("{:056x}.onion", i + 1);
+            if insert_candidate(
+                &mut nodes,
+                &mut subnet_counts,
+                &DiscoveredAddr {
+                    host,
+                    port: 8168,
+                    net_type: "onion",
+                },
+                100,
+                false,
+                max_nodes,
+            ) {
+                total_onion_added += 1;
+            }
+        }
+        assert_eq!(
+            total_onion_added,
+            max_nodes / 5,
+            "total .onion residency must cap at max_nodes / 5"
+        );
+        // Clearnet peers must still be admitted into remaining capacity.
+        assert!(
+            insert_candidate(
+                &mut nodes,
+                &mut subnet_counts,
+                &DiscoveredAddr {
+                    host: "95.179.153.189".into(),
+                    port: 8168,
+                    net_type: "ipv4",
+                },
+                100,
+                false,
+                max_nodes,
+            ),
+            "clearnet discovery must not be blocked by .onion gossip cap"
+        );
+
+        // 2. When Tor probing is disabled (`onion = None`), `crawl_once` must skip gossiped
+        //    `.onion` records completely, and when enabled it must skip non-default ports.
+        let gossip_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gossip_addr = gossip_listener.local_addr().unwrap();
+        let default_port = Network::Regtest.default_p2p_port();
+        tokio::spawn(async move {
+            let (sock, _) = gossip_listener.accept().await.unwrap();
+            let mut server =
+                PeerConnection::from_stream(sock, Network::Regtest, Duration::from_secs(5));
+            let mut replied = false;
+            while let Ok(msg) = server.recv().await {
+                match msg {
+                    NetworkMessage::Version(mut v) => {
+                        if !replied {
+                            replied = true;
+                            v.nonce = v.nonce.wrapping_add(1);
+                            let _ = server.send(&NetworkMessage::Version(v)).await;
+                            let _ = server.send(&NetworkMessage::Verack).await;
+                        }
+                    }
+                    NetworkMessage::GetAddr => {
+                        let entries = vec![
+                            AddrV2Entry {
+                                timestamp: 1_750_000_000,
+                                services: ServiceFlags::NETWORK,
+                                addr: AddrV2::TorV3([0x11; 32]),
+                                port: default_port,
+                            },
+                            AddrV2Entry {
+                                timestamp: 1_750_000_000,
+                                services: ServiceFlags::NETWORK,
+                                addr: AddrV2::TorV3([0x22; 32]),
+                                port: default_port.wrapping_add(1),
+                            },
+                        ];
+                        let _ = server.send(&NetworkMessage::AddrV2(entries)).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(CrawlerStore::open(dir.path()).unwrap());
+        let now = unix_now();
+        store
+            .save_nodes(&[CrawledNode {
+                key: canonical_key(&gossip_addr.ip().to_string(), gossip_addr.port()),
+                host: gossip_addr.ip().to_string(),
+                port: gossip_addr.port(),
+                net_type: "ipv4".into(),
+                user_agent: String::new(),
+                protocol_version: 0,
+                services: 0,
+                start_height: 0,
+                latency_ms: 0,
+                is_masternode: false,
+                first_seen: now,
+                last_seen: now,
+                last_success: 0,
+            }])
+            .unwrap();
+
+        let mut cfg = CrawlerConfig::for_network(Network::Regtest);
+        cfg.probe_timeout = Duration::from_secs(3);
+        cfg.addr_wait = Duration::from_secs(2);
+        cfg.max_passes = 1;
+        cfg.skip_geo = true;
+        let (crawler, _snap) = NetworkCrawler::new(cfg, Arc::clone(&store), None).unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let _ = crawler.crawl_once(&rx).await;
+
+        let persisted = store.load_nodes().unwrap();
+        assert!(
+            persisted.iter().all(|n| n.net_type != "onion"),
+            "gossiped .onion addresses must not be admitted when Tor probing is disabled"
+        );
+    }
+
+    #[test]
+    fn hydrate_snapshot_from_store_uses_mmdb_and_respects_skip_geo() {
+        use crate::geo::test_mmdb::{
+            build_single_record_mmdb, mmdb_double, mmdb_map, mmdb_str, mmdb_u32,
+        };
+        use firodata_db::GeoRecord;
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(CrawlerStore::open(dir.path()).unwrap());
+        let now = unix_now();
+        store
+            .save_nodes(&[CrawledNode {
+                key: "95.179.153.189:8168".into(),
+                host: "95.179.153.189".into(),
+                port: 8168,
+                net_type: "ipv4".into(),
+                user_agent: "/Firo:0.14.14/".into(),
+                protocol_version: 90032,
+                services: 1,
+                start_height: 1_000_000,
+                latency_ms: 42,
+                is_masternode: false,
+                first_seen: now,
+                last_seen: now,
+                last_success: now,
+            }])
+            .unwrap();
+
+        let city_record = mmdb_map(&[
+            (
+                "country",
+                mmdb_map(&[
+                    ("iso_code", mmdb_str("DE")),
+                    ("names", mmdb_map(&[("en", mmdb_str("Germany"))])),
+                ]),
+            ),
+            (
+                "city",
+                mmdb_map(&[("names", mmdb_map(&[("en", mmdb_str("Frankfurt"))]))]),
+            ),
+            (
+                "location",
+                mmdb_map(&[
+                    ("latitude", mmdb_double(50.1109)),
+                    ("longitude", mmdb_double(8.6821)),
+                ]),
+            ),
+        ]);
+        let asn_record = mmdb_map(&[
+            ("autonomous_system_number", mmdb_u32(20473)),
+            ("autonomous_system_organization", mmdb_str("Vultr")),
+        ]);
+        let city_path = dir.path().join("city.mmdb");
+        let asn_path = dir.path().join("asn.mmdb");
+        std::fs::write(
+            &city_path,
+            build_single_record_mmdb("GeoIP2-City", &city_record),
+        )
+        .unwrap();
+        std::fs::write(
+            &asn_path,
+            build_single_record_mmdb("GeoLite2-ASN", &asn_record),
+        )
+        .unwrap();
+
+        let mut mmdb_cfg = CrawlerConfig::for_network(Network::Mainnet);
+        mmdb_cfg.geo_city_mmdb = Some(city_path);
+        mmdb_cfg.geo_asn_mmdb = Some(asn_path);
+        let (_crawler, snap) = NetworkCrawler::new(mmdb_cfg, Arc::clone(&store), None).unwrap();
+        let hydrated = snap.load();
+        assert_eq!(hydrated.nodes[0].country_code, "DE");
+        assert_eq!(hydrated.nodes[0].country_name, "Germany");
+        assert_eq!(hydrated.nodes[0].city, "Frankfurt");
+        assert_eq!(hydrated.nodes[0].asn, "AS20473 Vultr");
+        assert_eq!(hydrated.summary.countries.len(), 1);
+        assert_eq!(hydrated.summary.asns.len(), 1);
+
+        // When `skip_geo = true`, startup hydration must omit cached `geo_cache` entries too.
+        store
+            .put_geo_batch(&[(
+                "95.179.153.189".into(),
+                GeoRecord {
+                    country_code: "US".into(),
+                    country_name: "United States".into(),
+                    city: "New York".into(),
+                    lat: 40.7,
+                    lon: -74.0,
+                    asn: "AS64512 Example".into(),
+                    fetched_at: now,
+                },
+            )])
+            .unwrap();
+        let mut skip_cfg = CrawlerConfig::for_network(Network::Mainnet);
+        skip_cfg.skip_geo = true;
+        let (_crawler2, snap2) = NetworkCrawler::new(skip_cfg, Arc::clone(&store), None).unwrap();
+        let hydrated2 = snap2.load();
+        assert_eq!(hydrated2.nodes[0].country_code, "");
+        assert_eq!(hydrated2.summary.countries.len(), 0);
     }
 }

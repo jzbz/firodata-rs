@@ -198,3 +198,104 @@ assert_eq "$(default_cache_mb_for_mem_kb 67108864)" "8192"
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+fn build_synthetic_v4_ed25519_pubkey(seed_byte: u8) -> Vec<u8> {
+    let oid = [0x09u8, 0x2b, 0x06, 0x01, 0x04, 0x01, 0xda, 0x47, 0x0f, 0x01];
+    let mut body = Vec::with_capacity(51);
+    body.extend_from_slice(&[0x04, 0x65, 0x00, 0x00, 0x00, 22]);
+    body.extend_from_slice(&oid);
+    body.extend_from_slice(&[0x01, 0x07, 0x40]);
+    body.extend_from_slice(&[seed_byte; 32]);
+
+    let uid = b"Test Key <test@example.org>";
+    let mut pkt = Vec::with_capacity(2 + body.len() + 2 + uid.len());
+    pkt.push(0x98);
+    pkt.push(body.len() as u8);
+    pkt.extend_from_slice(&body);
+    pkt.push(0xb4);
+    pkt.push(uid.len() as u8);
+    pkt.extend_from_slice(uid);
+    pkt
+}
+
+#[test]
+fn deploy_sh_verifies_caddy_gpg_fingerprint_and_writes_static_apt_source() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("deploy.sh");
+    let script_body = fs::read_to_string(&script).unwrap();
+
+    // 1. `deploy.sh` must pin Caddy's official Cloudsmith APT GPG fingerprint and must not curl
+    //    unauthenticated remote `debian.deb.txt` directly into `/etc/apt/sources.list.d/`.
+    assert!(
+        script_body.contains("65760C51EDEA2017CEA2CA15155B6D79CA56EA34"),
+        "deploy.sh must pin Caddy official Cloudsmith APT GPG fingerprint"
+    );
+    assert!(
+        !script_body.contains("debian.deb.txt"),
+        "deploy.sh must write static signed-by APT source locally instead of curling debian.deb.txt"
+    );
+
+    // 2. Exercise `install_caddy_apt_repo_from_key` against a rogue key, a matching key, and a
+    //    two-key smuggle bundle (`matching + rogue`) in an isolated temp directory.
+    let guard = TempDirGuard::new("caddy-gpg");
+    let key_a_path = guard.0.join("key-a.gpg");
+    let key_b_path = guard.0.join("key-b.gpg");
+    let bundle_path = guard.0.join("bundle.gpg");
+    let key_a = build_synthetic_v4_ed25519_pubkey(0x22);
+    // SHA-1(0x99 || 0x0033 || body(seed=0x22)) per RFC 4880 section 12.2:
+    let key_a_fpr = "D2319C28AEEFBEC272C47C2955FBB7C1B672B877";
+    let key_b = build_synthetic_v4_ed25519_pubkey(0x77);
+    let mut bundle = key_a.clone();
+    bundle.extend_from_slice(&key_b);
+    fs::write(&key_a_path, &key_a).unwrap();
+    fs::write(&key_b_path, &key_b).unwrap();
+    fs::write(&bundle_path, &bundle).unwrap();
+
+    let keyring_out = guard.0.join("caddy-keyring.gpg");
+    let list_out = guard.0.join("caddy-stable.list");
+
+    let harness = format!(
+        r#"set -euo pipefail
+source "{script}"
+
+# Rogue key (key_b != CADDY_GPG_FINGERPRINT) must fail without writing keyring or list.
+if ( install_caddy_apt_repo_from_key "{key_b}" "{keyring}" "{list}" ); then
+  echo "expected rogue GPG key to fail fingerprint verification" >&2
+  exit 1
+fi
+[[ ! -e "{keyring}" ]]
+[[ ! -e "{list}" ]]
+
+# Multi-key bundle (matching key_a + appended rogue key_b) must also fail.
+if ( install_caddy_apt_repo_from_key "{bundle}" "{keyring}" "{list}" "{key_a_fpr}" ); then
+  echo "expected multi-key bundle to fail single-key verification" >&2
+  exit 1
+fi
+[[ ! -e "{keyring}" ]]
+[[ ! -e "{list}" ]]
+
+# Matching single key succeeds and writes keyring + static signed-by APT source line.
+install_caddy_apt_repo_from_key "{key_a}" "{keyring}" "{list}" "{key_a_fpr}"
+[[ -s "{keyring}" ]]
+grep -qxF "deb [signed-by={keyring}] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main" "{list}"
+"#,
+        script = script.display(),
+        key_a = key_a_path.display(),
+        key_b = key_b_path.display(),
+        bundle = bundle_path.display(),
+        keyring = keyring_out.display(),
+        list = list_out.display(),
+        key_a_fpr = key_a_fpr,
+    );
+
+    let out = Command::new("bash")
+        .args(["-c", &harness])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "Caddy GPG fingerprint verification harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

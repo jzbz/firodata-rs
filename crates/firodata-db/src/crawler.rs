@@ -59,16 +59,12 @@ impl CrawlerStore {
         let txn = self.db.begin_write()?;
         {
             let mut tbl = txn.open_table(NODES)?;
-            let old_keys: Vec<String> = tbl
-                .iter()?
-                .map(|r| r.map(|(k, _)| k.value().to_string()))
-                .collect::<std::result::Result<_, _>>()?;
-            for k in old_keys {
-                tbl.remove(k.as_str())?;
-            }
+            while tbl.pop_first()?.is_some() {}
+            let mut scratch = Vec::with_capacity(256);
             for node in nodes {
-                let bytes = postcard::to_allocvec(node)?;
-                tbl.insert(node.key.as_str(), bytes.as_slice())?;
+                scratch.clear();
+                scratch = postcard::to_extend(node, scratch)?;
+                tbl.insert(node.key.as_str(), scratch.as_slice())?;
             }
         }
         txn.commit()?;
@@ -92,9 +88,11 @@ impl CrawlerStore {
         let txn = self.db.begin_write()?;
         {
             let mut tbl = txn.open_table(GEO_CACHE)?;
+            let mut scratch = Vec::with_capacity(128);
             for (ip, rec) in entries {
-                let bytes = postcard::to_allocvec(rec)?;
-                tbl.insert(ip.as_str(), bytes.as_slice())?;
+                scratch.clear();
+                scratch = postcard::to_extend(rec, scratch)?;
+                tbl.insert(ip.as_str(), scratch.as_slice())?;
             }
         }
         txn.commit()?;

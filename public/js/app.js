@@ -1,5 +1,40 @@
 // firodata-rs — Zero-bundler native ES module enhancements:
-// theme toggle, live /ws indicator, map mount, and interactive tools forms.
+// brand title auto-fit, theme toggle, live /ws indicator, map mount, and interactive tools forms.
+
+// 0. Auto-fit long instance brand titles in the 248px sidebar
+const brandNameEl = document.querySelector('.brand .name');
+function fitBrandName() {
+  if (!brandNameEl) return;
+  brandNameEl.classList.remove('is-wrapped');
+  brandNameEl.style.fontSize = '';
+  brandNameEl.removeAttribute('title');
+  const avail = brandNameEl.clientWidth;
+  const needed = brandNameEl.scrollWidth;
+  if (avail <= 0 || needed <= avail) return;
+  const fullText = (brandNameEl.textContent || '').trim();
+  const scaled = Math.floor(((17 * avail) / needed) * 2) / 2;
+  if (scaled >= 12) {
+    brandNameEl.style.fontSize = `${scaled}px`;
+    if (brandNameEl.scrollWidth > brandNameEl.clientWidth && scaled - 0.5 >= 11.5) {
+      brandNameEl.style.fontSize = `${scaled - 0.5}px`;
+    }
+    if (brandNameEl.scrollWidth > brandNameEl.clientWidth) {
+      brandNameEl.classList.add('is-wrapped');
+      brandNameEl.style.fontSize = '';
+      if (fullText) brandNameEl.title = fullText;
+    }
+  } else {
+    brandNameEl.classList.add('is-wrapped');
+    if (fullText) brandNameEl.title = fullText;
+  }
+}
+fitBrandName();
+if (document.fonts && document.fonts.ready) {
+  document.fonts.ready.then(fitBrandName).catch(() => {});
+}
+if (typeof window.addEventListener === 'function') {
+  window.addEventListener('resize', fitBrandName);
+}
 
 // 1. Dark / light theme toggle
 const themeBtn = document.querySelector('[data-theme-toggle]');
@@ -316,8 +351,14 @@ function wireJsonForm(formId, outId, endpoint) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      const data = await resp.json();
-      out.textContent = JSON.stringify(data, null, 2);
+      const text = await resp.text();
+      try {
+        const data = JSON.parse(text);
+        out.textContent = JSON.stringify(data, null, 2);
+      } catch (_) {
+        const detail = text.trim() || resp.statusText || 'request failed';
+        out.textContent = `HTTP ${resp.status}: ${detail}`;
+      }
     } catch (err) {
       out.textContent = `Request failed: ${err}`;
     }

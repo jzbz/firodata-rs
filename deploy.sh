@@ -71,6 +71,11 @@ RUSTUP_VERSION="1.29.3"
 RUSTUP_SHA256_AMD64="b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
 RUSTUP_SHA256_ARM64="9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282"
 
+# Pinned official Caddy Cloudsmith APT signing key primary OpenPGP fingerprint:
+# https://caddyserver.com/docs/install#debian-ubuntu-raspbian
+CADDY_GPG_FINGERPRINT="65760C51EDEA2017CEA2CA15155B6D79CA56EA34"
+CADDY_APT_REPO_URL="https://dl.cloudsmith.io/public/caddy/stable/deb/debian"
+
 # ---- Logging --------------------------------------------------------------
 
 if [[ -t 1 ]]; then
@@ -197,6 +202,36 @@ EOF
   fi
 }
 
+install_caddy_apt_repo_from_key() {
+  local key_file="$1"
+  local keyring_path="$2"
+  local list_path="$3"
+  local expected_fpr="${4:-$CADDY_GPG_FINGERPRINT}"
+  local tmp_gnupg colons pub_count primary_fpr
+
+  [[ -s "$key_file" ]] || die "Caddy GPG key file is missing or empty"
+  tmp_gnupg="$(mktemp -d)"
+  chmod 0700 "$tmp_gnupg"
+  if ! colons="$(gpg --homedir "$tmp_gnupg" --batch --no-tty --with-colons --show-keys "$key_file" 2>/dev/null)"; then
+    rm -rf "$tmp_gnupg"
+    die "failed inspecting Caddy GPG key"
+  fi
+  pub_count="$(printf '%s\n' "$colons" | awk -F: '$1 == "pub" { c++ } END { print c + 0 }')"
+  primary_fpr="$(printf '%s\n' "$colons" | awk -F: '$1 == "pub" { want=1; next } want && $1 == "fpr" { print toupper($10); exit }')"
+  if [[ "$pub_count" != "1" || "$primary_fpr" != "${expected_fpr^^}" ]]; then
+    rm -rf "$tmp_gnupg"
+    die "Caddy GPG key verification failed (pub_keys=${pub_count}, fpr='${primary_fpr:-none}', expected '${expected_fpr}')"
+  fi
+  if ! gpg --homedir "$tmp_gnupg" --batch --no-tty --dearmor --yes -o "$keyring_path" "$key_file" 2>/dev/null; then
+    rm -rf "$tmp_gnupg"
+    die "failed dearmoring verified Caddy GPG key"
+  fi
+  rm -rf "$tmp_gnupg"
+  chmod 0644 "$keyring_path"
+  printf 'deb [signed-by=%s] %s any-version main\n' "$keyring_path" "$CADDY_APT_REPO_URL" >"$list_path"
+  chmod 0644 "$list_path"
+}
+
 main() {
 # ---- Argument parsing -----------------------------------------------------
 
@@ -305,10 +340,18 @@ ok "base build tools installed"
 if ! command -v caddy >/dev/null 2>&1; then
   log "Installing Caddy from official Cloudsmith apt repository"
   install -d -m 0755 /usr/share/keyrings
-  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
-    | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
-    -o /etc/apt/sources.list.d/caddy-stable.list
+  caddy_key_tmp="$(mktemp)"
+  curl --proto '=https' --tlsv1.2 -fsSL -o "$caddy_key_tmp" \
+    'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
+    || { rm -f "$caddy_key_tmp"; die "failed downloading Caddy GPG key"; }
+  (
+    install_caddy_apt_repo_from_key \
+      "$caddy_key_tmp" \
+      "/usr/share/keyrings/caddy-stable-archive-keyring.gpg" \
+      "/etc/apt/sources.list.d/caddy-stable.list" \
+      "$CADDY_GPG_FINGERPRINT"
+  ) || { rm -f "$caddy_key_tmp"; exit 1; }
+  rm -f "$caddy_key_tmp"
   apt-get update -qq
   apt-get install -y -qq caddy >/dev/null
   ok "Caddy installed ($(caddy version | awk '{print $1}'))"

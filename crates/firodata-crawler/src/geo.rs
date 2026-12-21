@@ -240,7 +240,7 @@ impl GeoLocator {
         results
     }
 
-    fn lookup_mmdb(&self, ip: IpAddr, now: u64) -> Option<GeoRecord> {
+    pub(crate) fn lookup_mmdb(&self, ip: IpAddr, now: u64) -> Option<GeoRecord> {
         let mut country_code = String::new();
         let mut country_name = String::new();
         let mut city = String::new();
@@ -255,16 +255,24 @@ impl GeoLocator {
         {
             found = true;
             if let Some(iso) = c.country.iso_code {
-                country_code = iso.to_string();
+                country_code = firodata_db::sanitize_peer_str(iso, MAX_COUNTRY_CODE_LEN);
             }
             if let Some(en) = c.country.names.english {
-                country_name = en.to_string();
+                country_name = firodata_db::sanitize_peer_str(en, MAX_GEO_FIELD_LEN);
             }
             if let Some(en) = c.city.names.english {
-                city = en.to_string();
+                city = firodata_db::sanitize_peer_str(en, MAX_GEO_FIELD_LEN);
             }
-            lat = c.location.latitude.unwrap_or(0.0);
-            lon = c.location.longitude.unwrap_or(0.0);
+            let raw_lat = c.location.latitude.unwrap_or(0.0);
+            let raw_lon = c.location.longitude.unwrap_or(0.0);
+            if raw_lat.is_finite()
+                && raw_lon.is_finite()
+                && (-90.0..=90.0).contains(&raw_lat)
+                && (-180.0..=180.0).contains(&raw_lon)
+            {
+                lat = raw_lat;
+                lon = raw_lon;
+            }
         }
 
         if let Some(reader) = &self.asn_reader
@@ -272,12 +280,13 @@ impl GeoLocator {
             && let Ok(Some(a)) = res.decode::<maxminddb::geoip2::Asn<'_>>()
         {
             found = true;
-            match (a.autonomous_system_number, a.autonomous_system_organization) {
-                (Some(num), Some(org)) => asn = format!("AS{num} {org}"),
-                (Some(num), None) => asn = format!("AS{num}"),
-                (None, Some(org)) => asn = org.to_string(),
-                (None, None) => {}
-            }
+            let raw_asn = match (a.autonomous_system_number, a.autonomous_system_organization) {
+                (Some(num), Some(org)) => format!("AS{num} {org}"),
+                (Some(num), None) => format!("AS{num}"),
+                (None, Some(org)) => org.to_string(),
+                (None, None) => String::new(),
+            };
+            asn = firodata_db::sanitize_peer_str(&raw_asn, MAX_GEO_FIELD_LEN);
         }
 
         found.then_some(GeoRecord {
@@ -342,6 +351,99 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+pub(crate) mod test_mmdb {
+    pub fn mmdb_str(s: &str) -> Vec<u8> {
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len() + 2);
+        if bytes.len() < 29 {
+            out.push(0x40 | (bytes.len() as u8));
+        } else {
+            assert!(bytes.len() < 285, "test mmdb string >= 285 bytes");
+            out.push(0x40 | 0x1d);
+            out.push((bytes.len() - 29) as u8);
+        }
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    pub fn mmdb_double(v: f64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(9);
+        out.push(0x68);
+        out.extend_from_slice(&v.to_be_bytes());
+        out
+    }
+
+    pub fn mmdb_u16(v: u16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(3);
+        out.push(0xa2);
+        out.extend_from_slice(&v.to_be_bytes());
+        out
+    }
+
+    pub fn mmdb_u32(v: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5);
+        out.push(0xc4);
+        out.extend_from_slice(&v.to_be_bytes());
+        out
+    }
+
+    pub fn mmdb_u64(v: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(10);
+        out.push(0x08);
+        out.push(0x02);
+        out.extend_from_slice(&v.to_be_bytes());
+        out
+    }
+
+    pub fn mmdb_array(items: &[Vec<u8>]) -> Vec<u8> {
+        assert!(items.len() < 29);
+        let mut out = vec![items.len() as u8, 0x04];
+        for item in items {
+            out.extend_from_slice(item);
+        }
+        out
+    }
+
+    pub fn mmdb_map(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        assert!(entries.len() < 29);
+        let mut out = vec![0xe0 | (entries.len() as u8)];
+        for (k, v) in entries {
+            out.extend_from_slice(&mmdb_str(k));
+            out.extend_from_slice(v);
+        }
+        out
+    }
+
+    /// Builds a valid 1-node IPv4 MMDB v2 binary whose root record resolves every IPv4
+    /// lookup to `record_data` at offset 0 of the data section.
+    pub fn build_single_record_mmdb(db_type: &str, record_data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        // 1-node search tree (`record_size = 24`, 3 bytes left + 3 bytes right).
+        // Pointer `1 + 16 + 0 = 17` (`0x000011`) resolves to data offset 0.
+        out.extend_from_slice(&[0x00, 0x00, 0x11, 0x00, 0x00, 0x11]);
+        // 16-byte zero separator between search tree and data section.
+        out.extend_from_slice(&[0u8; 16]);
+        // Data section record at offset 0.
+        out.extend_from_slice(record_data);
+        // Metadata marker + metadata map.
+        out.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        let meta = mmdb_map(&[
+            ("binary_format_major_version", mmdb_u16(2)),
+            ("binary_format_minor_version", mmdb_u16(0)),
+            ("build_epoch", mmdb_u64(1_750_000_000)),
+            ("database_type", mmdb_str(db_type)),
+            ("description", mmdb_map(&[("en", mmdb_str("test"))])),
+            ("ip_version", mmdb_u16(4)),
+            ("languages", mmdb_array(&[mmdb_str("en")])),
+            ("node_count", mmdb_u32(1)),
+            ("record_size", mmdb_u16(24)),
+        ]);
+        out.extend_from_slice(&meta);
+        out
+    }
 }
 
 #[cfg(test)]
@@ -476,5 +578,70 @@ mod tests {
             res_field.is_empty() && store.get_geo("1.1.1.1").unwrap().is_none(),
             "row with oversized city field must be rejected"
         );
+    }
+
+    #[test]
+    fn lookup_mmdb_sanitizes_control_chars_and_non_finite_coordinates() {
+        use test_mmdb::{build_single_record_mmdb, mmdb_double, mmdb_map, mmdb_str, mmdb_u32};
+
+        let dir = tempdir().unwrap();
+        let long_city = format!("Frank\x00\x1ffurt{}", "x".repeat(200));
+        let city_record = mmdb_map(&[
+            (
+                "country",
+                mmdb_map(&[
+                    ("iso_code", mmdb_str("DE\r\nEXTRA123")),
+                    ("names", mmdb_map(&[("en", mmdb_str("Ger\x07many"))])),
+                ]),
+            ),
+            (
+                "city",
+                mmdb_map(&[("names", mmdb_map(&[("en", mmdb_str(&long_city))]))]),
+            ),
+            (
+                "location",
+                mmdb_map(&[
+                    ("latitude", mmdb_double(f64::NAN)),
+                    ("longitude", mmdb_double(f64::INFINITY)),
+                ]),
+            ),
+        ]);
+        let asn_record = mmdb_map(&[
+            ("autonomous_system_number", mmdb_u32(20473)),
+            (
+                "autonomous_system_organization",
+                mmdb_str("Vultr\x00\nHoldings"),
+            ),
+        ]);
+
+        let city_path = dir.path().join("city.mmdb");
+        let asn_path = dir.path().join("asn.mmdb");
+        std::fs::write(
+            &city_path,
+            build_single_record_mmdb("GeoIP2-City", &city_record),
+        )
+        .unwrap();
+        std::fs::write(
+            &asn_path,
+            build_single_record_mmdb("GeoLite2-ASN", &asn_record),
+        )
+        .unwrap();
+
+        let locator =
+            GeoLocator::new(Some(&city_path), Some(&asn_path), DEFAULT_GEO_TTL_SECS).unwrap();
+        let rec = locator
+            .lookup_mmdb("1.1.1.1".parse().unwrap(), 1_750_000_000)
+            .expect("mmdb record should decode");
+
+        assert_eq!(rec.lat, 0.0);
+        assert_eq!(rec.lon, 0.0);
+        assert!(!rec.country_code.chars().any(char::is_control));
+        assert!(rec.country_code.chars().count() <= MAX_COUNTRY_CODE_LEN);
+        assert_eq!(rec.country_name, "Germany");
+        assert!(!rec.city.chars().any(char::is_control));
+        assert!(rec.city.chars().count() <= MAX_GEO_FIELD_LEN);
+        assert_eq!(rec.asn, "AS20473 VultrHoldings");
+        // Verify sanitized record serializes cleanly to JSON without NaN/Infinity failure.
+        assert!(serde_json::to_string(&rec).is_ok());
     }
 }
