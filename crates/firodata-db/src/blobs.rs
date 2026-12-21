@@ -42,6 +42,83 @@ const MAX_RETAINED_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
 /// Target capacity to shrink oversized scratch buffers back down to (256 KiB).
 const SHRINK_SCRATCH_TARGET_BYTES: usize = 256 * 1024;
 
+/// Pre-serialized and pre-compressed block blob ready for batched append to [`BlockBlobStore`].
+///
+/// Building `PreparedBlob` values on worker threads moves consensus serialization and LZ4
+/// compression off the sequential `redb` indexer thread.
+#[derive(Debug, Clone)]
+pub struct PreparedBlob {
+    codec: u8,
+    payload: Vec<u8>,
+    raw_len: u32,
+}
+
+impl PreparedBlob {
+    /// Serializes `block` and compresses it with LZ4 whenever compression shrinks the payload.
+    pub fn from_block(block: &Block) -> Result<Self> {
+        let mut raw = Vec::new();
+        block.consensus_encode(&mut raw)?;
+        Self::from_raw_vec(raw)
+    }
+
+    /// Compresses `raw` block bytes with LZ4 whenever compression shrinks the payload.
+    pub fn from_raw_bytes(raw: &[u8]) -> Result<Self> {
+        let raw_len = u32::try_from(raw.len())
+            .map_err(|_| DbError::Invariant("raw block exceeds 4 GiB".into()))?;
+        let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
+        let mut comp = vec![0u8; max_out];
+        let comp_len = lz4_flex::block::compress_into(raw, &mut comp)
+            .map_err(|e| DbError::Invariant(format!("lz4 compress_into failed: {e}")))?;
+        let (codec, payload) = if comp_len < raw.len() {
+            comp.truncate(comp_len);
+            if comp.capacity().saturating_sub(comp_len) > 4096 {
+                comp.shrink_to_fit();
+            }
+            (CODEC_LZ4, comp)
+        } else {
+            (CODEC_RAW, raw.to_vec())
+        };
+        let _ = u32::try_from(payload.len())
+            .map_err(|_| DbError::Invariant("block payload exceeds 4 GiB".into()))?;
+        Ok(Self {
+            codec,
+            payload,
+            raw_len,
+        })
+    }
+
+    fn from_raw_vec(raw: Vec<u8>) -> Result<Self> {
+        let raw_len = u32::try_from(raw.len())
+            .map_err(|_| DbError::Invariant("raw block exceeds 4 GiB".into()))?;
+        let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
+        let mut comp = vec![0u8; max_out];
+        let comp_len = lz4_flex::block::compress_into(&raw, &mut comp)
+            .map_err(|e| DbError::Invariant(format!("lz4 compress_into failed: {e}")))?;
+        let (codec, payload) = if comp_len < raw.len() {
+            comp.truncate(comp_len);
+            if comp.capacity().saturating_sub(comp_len) > 4096 {
+                comp.shrink_to_fit();
+            }
+            (CODEC_LZ4, comp)
+        } else {
+            (CODEC_RAW, raw)
+        };
+        let _ = u32::try_from(payload.len())
+            .map_err(|_| DbError::Invariant("block payload exceeds 4 GiB".into()))?;
+        Ok(Self {
+            codec,
+            payload,
+            raw_len,
+        })
+    }
+
+    /// Returns the uncompressed consensus-serialized block size in bytes.
+    #[inline]
+    pub const fn raw_len(&self) -> u32 {
+        self.raw_len
+    }
+}
+
 struct WriterState {
     file_id: u32,
     file: File,
@@ -136,6 +213,92 @@ impl BlockBlobStore {
             ..
         } = &mut *guard;
         write_raw_locked(&self.dir, file_id, file, offset, comp_scratch, raw)
+    }
+
+    /// Appends a slice of pre-compressed [`PreparedBlob`] records to the active segment file
+    /// using one contiguous write per segment.
+    pub fn append_prepared_batch(&self, blobs: &[PreparedBlob]) -> Result<Vec<BlockBlobPtr>> {
+        self.append_prepared_iter(blobs.len(), blobs.iter())
+    }
+
+    /// Appends pre-compressed [`PreparedBlob`] references to the active segment file using
+    /// one contiguous write per segment.
+    pub fn append_prepared_refs(&self, blobs: &[&PreparedBlob]) -> Result<Vec<BlockBlobPtr>> {
+        self.append_prepared_iter(blobs.len(), blobs.iter().copied())
+    }
+
+    fn append_prepared_iter<'a, I>(&self, len: usize, blobs: I) -> Result<Vec<BlockBlobPtr>>
+    where
+        I: IntoIterator<Item = &'a PreparedBlob>,
+    {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| DbError::Invariant("block blob writer mutex poisoned".into()))?;
+        let WriterState {
+            file_id,
+            file,
+            offset,
+            raw_scratch,
+            ..
+        } = &mut *guard;
+
+        raw_scratch.clear();
+        let res = (|| -> Result<Vec<BlockBlobPtr>> {
+            let mut ptrs = Vec::with_capacity(len);
+            for blob in blobs {
+                let payload_len = u32::try_from(blob.payload.len())
+                    .map_err(|_| DbError::Invariant("block payload exceeds 4 GiB".into()))?;
+                let record_total = (RECORD_HEADER_BYTES as u64) + u64::from(payload_len);
+                let buffered_len = raw_scratch.len() as u64;
+                let projected_offset = offset.saturating_add(buffered_len);
+
+                if projected_offset > 0 && projected_offset + record_total > MAX_SEGMENT_BYTES {
+                    if !raw_scratch.is_empty() {
+                        flush_batch_buf_locked(file, offset, raw_scratch)?;
+                    }
+                    file.sync_data()?;
+                    let next_id = *file_id + 1;
+                    let next_path = segment_path(&self.dir, next_id);
+                    let next_file = OpenOptions::new()
+                        .create(true)
+                        .read(true)
+                        .write(true)
+                        .truncate(false)
+                        .open(&next_path)?;
+                    *file_id = next_id;
+                    *file = next_file;
+                    *offset = 0;
+                }
+
+                let write_offset = offset.saturating_add(raw_scratch.len() as u64);
+                let write_file_id = *file_id;
+                raw_scratch.push(blob.codec);
+                raw_scratch.extend_from_slice(&payload_len.to_le_bytes());
+                raw_scratch.extend_from_slice(&blob.payload);
+
+                ptrs.push(BlockBlobPtr {
+                    file_id: write_file_id,
+                    offset: write_offset,
+                    compressed_len: payload_len,
+                    raw_len: blob.raw_len,
+                });
+            }
+
+            if !raw_scratch.is_empty() {
+                flush_batch_buf_locked(file, offset, raw_scratch)?;
+            }
+            Ok(ptrs)
+        })();
+
+        raw_scratch.clear();
+        if raw_scratch.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+            raw_scratch.shrink_to(SHRINK_SCRATCH_TARGET_BYTES);
+        }
+        res
     }
 
     /// Flushes and fsyncs the active segment file to disk (called before committing a `redb` batch).
@@ -339,6 +502,19 @@ fn write_raw_locked(
     })
 }
 
+fn flush_batch_buf_locked(file: &mut File, offset: &mut u64, buf: &mut Vec<u8>) -> Result<()> {
+    let write_offset = *offset;
+    file.seek(SeekFrom::Start(write_offset))?;
+    if let Err(e) = file.write_all(buf) {
+        let _ = file.seek(SeekFrom::Start(write_offset));
+        let _ = file.set_len(write_offset);
+        return Err(e.into());
+    }
+    *offset = offset.saturating_add(buf.len() as u64);
+    buf.clear();
+    Ok(())
+}
+
 fn segment_path(dir: &Path, file_id: u32) -> PathBuf {
     dir.join(format!("blk{file_id:05}.dat"))
 }
@@ -439,5 +615,44 @@ mod tests {
             store.read_raw_bytes(ptr2).is_err(),
             "truncated payload must no longer be readable"
         );
+    }
+
+    #[test]
+    fn append_prepared_batch_matches_append_block_byte_for_byte() {
+        let dir_single = tempdir().unwrap();
+        let dir_batch = tempdir().unwrap();
+        let single_store = BlockBlobStore::open(dir_single.path()).unwrap();
+        let batch_store = BlockBlobStore::open(dir_batch.path()).unwrap();
+
+        let genesis = Block::genesis(Network::Mainnet);
+        let raw_small = b"short-incompressible";
+        let raw_large = vec![0xABu8; 32 * 1024];
+
+        let p0 = single_store.append_block(&genesis).unwrap();
+        let p1 = single_store.append_raw_bytes(raw_small).unwrap();
+        let p2 = single_store.append_raw_bytes(&raw_large).unwrap();
+
+        let prepared = vec![
+            PreparedBlob::from_block(&genesis).unwrap(),
+            PreparedBlob::from_raw_bytes(raw_small).unwrap(),
+            PreparedBlob::from_raw_bytes(&raw_large).unwrap(),
+        ];
+        let ptrs = batch_store.append_prepared_batch(&prepared).unwrap();
+        assert_eq!(ptrs, vec![p0, p1, p2]);
+        assert_eq!(
+            single_store.cursor().unwrap(),
+            batch_store.cursor().unwrap()
+        );
+        assert_eq!(
+            fs::read(segment_path(dir_single.path(), 0)).unwrap(),
+            fs::read(segment_path(dir_batch.path(), 0)).unwrap(),
+            "prepared batch segment bytes must match single-record appends identically"
+        );
+        assert_eq!(
+            batch_store.read_block(ptrs[0], Network::Mainnet).unwrap(),
+            genesis
+        );
+        assert_eq!(batch_store.read_raw_bytes(ptrs[1]).unwrap(), raw_small);
+        assert_eq!(batch_store.read_raw_bytes(ptrs[2]).unwrap(), raw_large);
     }
 }

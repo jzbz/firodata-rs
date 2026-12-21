@@ -58,5 +58,11 @@ impl From<redb::CommitError> for DbError {
     }
 }
 
+impl From<redb::SetDurabilityError> for DbError {
+    fn from(err: redb::SetDurabilityError) -> Self {
+        Self::Redb(Box::new(err.into()))
+    }
+}
+
 /// Convenience result alias for `firodata-db`.
 pub type Result<T> = std::result::Result<T, DbError>;

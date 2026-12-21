@@ -6,9 +6,9 @@ pub mod crawler;
 pub mod error;
 pub mod types;
 
-pub use blobs::BlockBlobStore;
+pub use blobs::{BlockBlobStore, PreparedBlob};
 pub use chain::{
-    ChainStore, MAX_UNDO_DEPTH, decode_spark_spend_payload, extract_spark_name_data,
+    ChainStore, MAX_UNDO_DEPTH, PreparedBlock, decode_spark_spend_payload, extract_spark_name_data,
     spark_names_start_block,
 };
 pub use crawler::CrawlerStore;
@@ -1055,6 +1055,113 @@ mod tests {
         assert_eq!(
             reopened.read_block(1).unwrap().unwrap().block_hash(),
             blk1.block_hash()
+        );
+    }
+
+    #[test]
+    fn non_durable_headers_and_prepared_blocks_persist_after_flush_and_match_connect_blocks() {
+        let dir_prepared = tempdir().unwrap();
+        let dir_direct = tempdir().unwrap();
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x33; 20]), Network::Mainnet);
+        let bob = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x44; 20]), Network::Mainnet);
+
+        let genesis = Block::genesis(Network::Mainnet);
+        let cb1 = make_coinbase(1, alice.script_pubkey(), 50_0000_0000);
+        let cb1_txid = cb1.txid();
+        let blk1 = make_block(&genesis, 1_420_000_000, vec![cb1]);
+        let cb2 = make_coinbase(2, bob.script_pubkey(), 50_0000_0000);
+        let spend1 = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(49_9990_0000),
+                bob.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let spend1_txid = spend1.txid();
+        let cb2_txid = cb2.txid();
+        let blk2 = make_block(&blk1, 1_420_000_150, vec![cb2, spend1]);
+
+        let expected_headers: Vec<(u32, HeaderMeta)> = [(0u32, &genesis), (1, &blk1), (2, &blk2)]
+            .into_iter()
+            .map(|(h, blk)| {
+                (
+                    h,
+                    HeaderMeta {
+                        hash: *blk.block_hash().as_bytes(),
+                        prev_hash: *blk.header.prev_blockhash.as_bytes(),
+                        merkle_root: *blk.header.merkle_root.as_bytes(),
+                        version: blk.header.version,
+                        time: blk.header.time,
+                        bits: blk.header.bits,
+                        pow_era: PowEra::from_header(&blk.header),
+                        chain_work: [h as u8; 32],
+                        pow_verified: true,
+                    },
+                )
+            })
+            .collect();
+
+        let direct_store =
+            ChainStore::open(dir_direct.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        direct_store.put_headers_batch(&expected_headers).unwrap();
+        let direct_summary = direct_store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+
+        let confirmed_txids = {
+            let store =
+                ChainStore::open(dir_prepared.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+            store
+                .put_headers_batch_with_durability(&expected_headers, false)
+                .unwrap();
+            store.flush_durable().unwrap();
+
+            let prepared = vec![
+                PreparedBlock::from_block(0, genesis.clone()).unwrap(),
+                PreparedBlock::from_block(1, blk1.clone()).unwrap(),
+                PreparedBlock::from_block(2, blk2.clone()).unwrap(),
+            ];
+            let (prep_summary, txids) = store
+                .connect_prepared_blocks_batch(&prepared, true, false)
+                .unwrap();
+            assert_eq!(prep_summary, direct_summary);
+            store.flush_durable_with_blobs().unwrap();
+            txids
+        };
+
+        assert_eq!(
+            confirmed_txids,
+            vec![
+                genesis.transactions[0].txid(),
+                cb1_txid,
+                cb2_txid,
+                spend1_txid
+            ]
+        );
+
+        let reopened =
+            ChainStore::open(dir_prepared.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        assert_eq!(reopened.chain_summary().unwrap(), direct_summary);
+        for (h, hdr) in &expected_headers {
+            assert_eq!(
+                reopened
+                    .get_header_height_by_hash(&firo::BlockHash::from_bytes(hdr.hash))
+                    .unwrap(),
+                Some(*h)
+            );
+        }
+        assert_eq!(
+            reopened.read_block(2).unwrap().unwrap().block_hash(),
+            blk2.block_hash()
+        );
+        let bob_key = AddrKey::from_script(&bob.script_pubkey(), Network::Mainnet).unwrap();
+        assert_eq!(
+            reopened.get_addr_summary(&bob_key).unwrap(),
+            direct_store.get_addr_summary(&bob_key).unwrap()
         );
     }
 }
