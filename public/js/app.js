@@ -387,14 +387,14 @@ wireJsonForm('tool-verify-form', 'tool-verify-out', '/api/v1/tools/verify-messag
   if (!scrim || !input || !list) return;
 
   const STATIC_ITEMS = [
-    { title: 'Dashboard', subtitle: 'Overview, latest blocks, mempool & Spark KPIs', href: '/', group: 'Pages', chip: 'G D', chord: 'd', keywords: 'home overview main' },
-    { title: 'Blocks', subtitle: 'Browse FiroPoW, MTP & Legacy blocks', href: '/blocks', group: 'Pages', chip: 'G B', chord: 'b', keywords: 'chain height firopow mtp' },
-    { title: 'Mempool', subtitle: 'Live unconfirmed transactions & InstantSend locks', href: '/mempool', group: 'Pages', chip: 'G M', chord: 'm', keywords: 'unconfirmed islock pending' },
-    { title: 'Spark Names', subtitle: 'On-chain Spark alias directory & search', href: '/names', group: 'Pages', chip: 'G S', chord: 's', keywords: 'alias spark privacy directory' },
-    { title: 'Masternodes', subtitle: 'Deterministic Masternode List & LLMQ quorums', href: '/masternodes', group: 'Pages', chip: 'G L', chord: 'l', keywords: 'mn llmq chainlock evo' },
-    { title: 'Charts', subtitle: 'Historical issuance, fees, Spark mints & difficulty', href: '/charts', group: 'Pages', chip: 'G C', chord: 'c', keywords: 'graphs metrics' },
-    { title: 'World Map', subtitle: 'Global P2P node & Masternode distribution', href: '/map', group: 'Network', chip: 'G W', chord: 'w', keywords: 'geo peers globe' },
-    { title: 'Nodes', subtitle: 'Searchable directory of reachable P2P nodes', href: '/map/nodes', group: 'Network', chip: 'G N', chord: 'n', keywords: 'peers onion tor' },
+    { title: 'Dashboard', subtitle: 'Overview, latest blocks, mempool & Spark KPIs', href: '/', group: 'Pages', chip: 'Page', chord: 'd', keywords: 'home overview main' },
+    { title: 'Blocks', subtitle: 'Browse FiroPoW, MTP & Legacy blocks', href: '/blocks', group: 'Pages', chip: 'Page', chord: 'b', keywords: 'chain height firopow mtp' },
+    { title: 'Mempool', subtitle: 'Live unconfirmed transactions & InstantSend locks', href: '/mempool', group: 'Pages', chip: 'Page', chord: 'm', keywords: 'unconfirmed islock pending' },
+    { title: 'Spark Names', subtitle: 'On-chain Spark alias directory & search', href: '/names', group: 'Pages', chip: 'Page', chord: 's', keywords: 'alias spark privacy directory' },
+    { title: 'Masternodes', subtitle: 'Deterministic Masternode List & LLMQ quorums', href: '/masternodes', group: 'Pages', chip: 'Page', chord: 'l', keywords: 'mn llmq chainlock evo' },
+    { title: 'Charts', subtitle: 'Historical issuance, fees, Spark mints & difficulty', href: '/charts', group: 'Pages', chip: 'Page', chord: 'c', keywords: 'graphs metrics' },
+    { title: 'World Map', subtitle: 'Global P2P node & Masternode distribution', href: '/map', group: 'Network', chip: 'Map', chord: 'w', keywords: 'geo peers globe' },
+    { title: 'Nodes', subtitle: 'Searchable directory of reachable P2P nodes', href: '/map/nodes', group: 'Network', chip: 'Nodes', chord: 'n', keywords: 'peers onion tor' },
     { title: 'Tools — Decode / Broadcast / Verify', subtitle: 'Decode raw tx hex, broadcast to P2P & verify message', href: '/tools', group: 'Tools & Actions', chip: 'Tools', keywords: 'rawtx broadcast verify message signature' },
     { title: 'API Reference', subtitle: 'REST /api/v1 & live WebSocket documentation', href: '/api', group: 'Tools & Actions', chip: 'API', keywords: 'json rest websocket' },
     { title: 'Toggle Dark / Light Theme', subtitle: 'Switch color scheme immediately', action: 'theme', group: 'Tools & Actions', chip: 'Theme', dot: 'alt', keywords: 'dark light mode appearance' },
@@ -501,19 +501,21 @@ wireJsonForm('tool-verify-form', 'tool-verify-out', '/api/v1/tools/verify-messag
       : STATIC_ITEMS;
 
     const curPath = typeof window !== 'undefined' && window.location ? window.location.pathname : '';
+    const qlNorm = ql.replace(/\s+/g, ' ');
     const scored = [];
     for (let i = 0; i < catalog.length; i += 1) {
       const item = catalog[i];
       const titleL = item.title.toLowerCase();
+      const chordExact = Boolean(item.chord && (qlNorm === `g${item.chord}` || qlNorm === `g ${item.chord}`));
       const hay = `${titleL} ${(item.subtitle || '').toLowerCase()} ${(item.keywords || '').toLowerCase()} ${(item.href || '').toLowerCase()}`;
-      if (!ql || hay.includes(ql)) {
-        const rank = !ql ? 0 : titleL.startsWith(ql) ? 1 : titleL.includes(ql) ? 2 : 3;
+      if (!ql || chordExact || hay.includes(ql)) {
+        const rank = !ql ? 0 : chordExact ? 0 : titleL.startsWith(ql) ? 1 : titleL.includes(ql) ? 2 : 3;
         scored.push({
           rank,
           order: i,
           item: {
             ...item,
-            chip: !q && !item.chord && item.href && item.href === curPath ? 'Current' : item.chip,
+            chip: !q && item.href && item.href === curPath ? 'Current' : item.chip,
           },
         });
       }
