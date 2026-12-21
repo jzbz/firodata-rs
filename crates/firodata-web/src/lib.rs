@@ -178,6 +178,8 @@ mod tests {
             "/api/v1/block/0",
             "/api/v1/map/summary",
             "/public/css/main.css",
+            "/public/fonts/space-grotesk-latin.woff2",
+            "/public/fonts/jetbrains-mono-latin.woff2",
             "/public/js/worldmap.js",
             "/public/images/firo.svg",
             "/public/images/og-card.png",
@@ -207,6 +209,12 @@ mod tests {
         assert!(html.contains(r#"<div class="row"><span>firodata-rs</span><span class="v">v"#));
         assert!(html.contains(r#"<a href="/api">api</a>"#));
         assert!(!html.contains(r#"<a href="/api">API</a>"#));
+        assert!(html.contains(
+            r#"<link rel="preload" href="/public/fonts/space-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>"#
+        ));
+        assert!(html.contains(
+            r#"<link rel="preload" href="/public/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>"#
+        ));
         assert!(html.contains(r#"<a href="https://github.com/jzbz/firodata-rs">firodata-rs<svg"#));
     }
 
