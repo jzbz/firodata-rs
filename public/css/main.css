@@ -316,7 +316,9 @@
 
   .topbar {
     position: sticky; top: 0; z-index: 20;
-    display: flex; align-items: center; gap: 12px;
+    display: grid;
+    grid-template-columns: 1fr minmax(260px, 560px) 1fr;
+    align-items: center; gap: 12px;
     padding: 12px 28px;
     background: var(--topbar-bg);
     backdrop-filter: blur(16px);
@@ -325,7 +327,9 @@
   }
 
   .search {
-    flex: 1; max-width: 540px;
+    grid-column: 2;
+    width: 100%;
+    min-width: 0;
     display: flex; align-items: center; gap: 9px;
     padding: 8px 13px;
     border-radius: 11px;
@@ -341,7 +345,12 @@
   }
   .search input::placeholder { color: var(--dim); }
 
-  .spacer { flex: 1; }
+  .topbar-actions {
+    grid-column: 3;
+    justify-self: end;
+    display: flex; align-items: center; gap: 12px;
+    flex-shrink: 0;
+  }
 
   .pill-live {
     display: inline-flex; align-items: center; gap: 6px;
@@ -351,6 +360,7 @@
     border: 1px solid var(--border);
     font-size: 12px;
     color: var(--text-2);
+    white-space: nowrap;
   }
   .pill-live .pulse {
     width: 7px; height: 7px; border-radius: 50%;
@@ -411,6 +421,9 @@
     .nav-sep, .run-node, .node-status { display: none; }
     .shell { flex-direction: column; }
     .main { margin-left: 0; }
+    .topbar { display: flex; gap: 10px; }
+    .search { flex: 1; max-width: none; }
+    .topbar-actions { gap: 10px; }
     .topbar, .content, .colophon { padding-left: 16px; padding-right: 16px; }
   }
 }
