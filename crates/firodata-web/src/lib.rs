@@ -215,6 +215,8 @@ mod tests {
         assert!(html.contains(
             r#"<link rel="preload" href="/public/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>"#
         ));
+        assert!(html.contains(r#"id="cmd-palette""#));
+        assert!(html.contains("data-cmd-kbd"));
         assert!(html.contains(r#"<a href="https://github.com/jzbz/firodata-rs">firodata-rs<svg"#));
     }
 

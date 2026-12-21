@@ -367,3 +367,340 @@ function wireJsonForm(formId, outId, endpoint) {
 wireJsonForm('tool-decode-form', 'tool-decode-out', '/api/v1/tools/decode');
 wireJsonForm('tool-broadcast-form', 'tool-broadcast-out', '/api/v1/tools/broadcast');
 wireJsonForm('tool-verify-form', 'tool-verify-out', '/api/v1/tools/verify-message');
+
+// 6. Ctrl+K / Cmd+K Spotlight command palette & universal search
+(function initCommandPalette() {
+  const scrim = document.getElementById('cmd-palette');
+  const input = document.getElementById('cmd-input');
+  const list = document.getElementById('cmd-list');
+  const escBtn = document.getElementById('cmd-esc');
+  const kbdHint = document.querySelector('[data-cmd-kbd]');
+  const topSearchForm = document.querySelector('.topbar .search');
+  const topSearchInput = topSearchForm ? topSearchForm.querySelector('input[name="q"]') : null;
+
+  const isApple = typeof navigator !== 'undefined'
+    && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+  if (kbdHint) {
+    kbdHint.textContent = isApple ? '⌘K' : '^K';
+  }
+  if (!scrim || !input || !list) return;
+
+  const STATIC_ITEMS = [
+    { title: 'Dashboard', subtitle: 'Overview, latest blocks, mempool & Spark KPIs', href: '/', group: 'Pages', chip: 'Page', keywords: 'home overview main' },
+    { title: 'Blocks', subtitle: 'Browse FiroPoW, MTP & Legacy blocks', href: '/blocks', group: 'Pages', chip: 'Page', keywords: 'chain height firopow mtp' },
+    { title: 'Mempool', subtitle: 'Live unconfirmed transactions & InstantSend locks', href: '/mempool', group: 'Pages', chip: 'Page', keywords: 'unconfirmed islock pending' },
+    { title: 'Spark Names', subtitle: 'On-chain Spark alias directory & search', href: '/names', group: 'Pages', chip: 'Page', keywords: 'alias spark privacy directory' },
+    { title: 'Masternodes', subtitle: 'Deterministic Masternode List & LLMQ quorums', href: '/masternodes', group: 'Pages', chip: 'Page', keywords: 'mn llmq chainlock evo' },
+    { title: 'Charts', subtitle: 'Historical issuance, fees, Spark mints & difficulty', href: '/charts', group: 'Pages', chip: 'Page', keywords: 'graphs metrics' },
+    { title: 'World Map', subtitle: 'Global P2P node & Masternode distribution', href: '/map', group: 'Network', chip: 'Map', keywords: 'geo peers globe' },
+    { title: 'Nodes', subtitle: 'Searchable directory of reachable P2P nodes', href: '/map/nodes', group: 'Network', chip: 'Nodes', keywords: 'peers onion tor' },
+    { title: 'Tools — Decode / Broadcast / Verify', subtitle: 'Decode raw tx hex, broadcast to P2P & verify message', href: '/tools', group: 'Tools & Actions', chip: 'Tools', keywords: 'rawtx broadcast verify message signature' },
+    { title: 'API Reference', subtitle: 'REST /api/v1 & live WebSocket documentation', href: '/api', group: 'Tools & Actions', chip: 'API', keywords: 'json rest websocket' },
+    { title: 'Toggle Dark / Light Theme', subtitle: 'Switch color scheme immediately', action: 'theme', group: 'Tools & Actions', chip: 'Theme', dot: 'alt', keywords: 'dark light mode appearance' },
+    { title: 'Firo Documentation', subtitle: 'docs.firo.one — opens in a new tab', href: 'https://docs.firo.one/', external: true, group: 'Tools & Actions', chip: '↗', keywords: 'docs guide help reference' },
+  ];
+
+  let items = [];
+  let selectedIdx = 0;
+
+  function currentTipHeight() {
+    const el = document.querySelector('[data-indexed-height]');
+    const digits = (el?.textContent || '').replace(/[^\d]/g, '');
+    return digits ? Number(digits) : null;
+  }
+
+  function detectChainEntity(q) {
+    if (/^\d{1,9}$/.test(q)) {
+      const h = Number(q);
+      return {
+        title: `Open Block #${fmtInt(h)}`,
+        subtitle: `/block/${q}`,
+        href: `/block/${q}`,
+        group: 'Direct Lookup',
+        chip: 'Block',
+        dot: 'accent',
+      };
+    }
+    if (/^[0-9a-fA-F]{64}$/.test(q)) {
+      return {
+        title: `Inspect Hash ${q.slice(0, 12)}…${q.slice(-8)}`,
+        subtitle: 'Resolve block hash or transaction ID via /search',
+        href: `/search?q=${encodeURIComponent(q)}`,
+        group: 'Direct Lookup',
+        chip: 'Hash / Tx',
+        dot: 'accent',
+      };
+    }
+    if (/^(a|Z|3|4|T|EXX|EXT|EXD|EXR)[1-9A-HJ-NP-Za-km-z]{24,42}$/.test(q)) {
+      return {
+        title: `Inspect Address ${q.slice(0, 14)}…${q.slice(-6)}`,
+        subtitle: 'Open Firo address summary & history via /search',
+        href: `/search?q=${encodeURIComponent(q)}`,
+        group: 'Direct Lookup',
+        chip: 'Address',
+        dot: 'accent',
+      };
+    }
+    if (/^(\d{1,3}\.){3}\d{1,3}(:\d+)?$/.test(q) || /^\[?[0-9a-fA-F:]+:[0-9a-fA-F:]+\]?(:\d+)?$/.test(q) || q.toLowerCase().includes('.onion')) {
+      return {
+        title: `Inspect Node ${q}`,
+        subtitle: 'Lookup peer in crawled P2P network map via /search',
+        href: `/search?q=${encodeURIComponent(q)}`,
+        group: 'Direct Lookup',
+        chip: 'Node',
+        dot: 'accent',
+      };
+    }
+    return null;
+  }
+
+  function buildItems(raw) {
+    const q = (raw || '').trim();
+    const ql = q.toLowerCase();
+    const out = [];
+
+    if (q) {
+      const entity = detectChainEntity(q);
+      if (entity) out.push(entity);
+    }
+
+    const tip = currentTipHeight();
+    const tipItem = tip !== null
+      ? {
+          title: `Latest Block (#${fmtInt(tip)})`,
+          subtitle: `Jump to current indexed tip -> /block/${tip}`,
+          href: `/block/${tip}`,
+          group: 'Tools & Actions',
+          chip: 'Tip',
+          dot: 'alt',
+          keywords: 'latest tip head best block',
+        }
+      : null;
+
+    const catalog = tipItem
+      ? [...STATIC_ITEMS.slice(0, 10), tipItem, ...STATIC_ITEMS.slice(10)]
+      : STATIC_ITEMS;
+
+    const curPath = typeof window !== 'undefined' && window.location ? window.location.pathname : '';
+    const scored = [];
+    for (let i = 0; i < catalog.length; i += 1) {
+      const item = catalog[i];
+      const titleL = item.title.toLowerCase();
+      const hay = `${titleL} ${(item.subtitle || '').toLowerCase()} ${(item.keywords || '').toLowerCase()} ${(item.href || '').toLowerCase()}`;
+      if (!ql || hay.includes(ql)) {
+        const rank = !ql ? 0 : titleL.startsWith(ql) ? 1 : titleL.includes(ql) ? 2 : 3;
+        scored.push({
+          rank,
+          order: i,
+          item: {
+            ...item,
+            chip: !q && item.href && item.href === curPath ? 'Current' : item.chip,
+          },
+        });
+      }
+    }
+    if (ql) {
+      scored.sort((a, b) => a.rank - b.rank || a.order - b.order);
+    }
+    for (const entry of scored) out.push(entry.item);
+
+    if (q && !out.some((x) => x.group === 'Direct Lookup')) {
+      out.push({
+        title: `Search explorer for "${q}"`,
+        subtitle: `/search?q=${q}`,
+        href: `/search?q=${encodeURIComponent(q)}`,
+        group: 'Direct Lookup',
+        chip: '↵',
+        dot: 'accent',
+      });
+    }
+
+    return out;
+  }
+
+  function updateSelectedVisuals() {
+    const rows = list.querySelectorAll('.cmd-row');
+    rows.forEach((row, i) => {
+      const isSel = i === selectedIdx;
+      row.classList.toggle('selected', isSel);
+      row.setAttribute('aria-selected', isSel ? 'true' : 'false');
+    });
+  }
+
+  function runItem(item) {
+    if (!item) return;
+    closePalette();
+    if (item.action === 'theme') {
+      if (themeBtn) themeBtn.click();
+      return;
+    }
+    if (item.external && item.href) {
+      if (typeof window.open === 'function') {
+        window.open(item.href, '_blank', 'noopener,noreferrer');
+      }
+      return;
+    }
+    if (item.href && window.location) {
+      window.location.assign(item.href);
+    }
+  }
+
+  function renderList(query) {
+    items = buildItems(query);
+    selectedIdx = Math.max(0, Math.min(selectedIdx, Math.max(0, items.length - 1)));
+    list.textContent = '';
+
+    let lastGroup = null;
+    items.forEach((item, idx) => {
+      if (item.group !== lastGroup) {
+        lastGroup = item.group;
+        const g = document.createElement('div');
+        g.className = 'cmd-group';
+        g.textContent = item.group;
+        list.appendChild(g);
+      }
+
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = `cmd-row${idx === selectedIdx ? ' selected' : ''}`;
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', idx === selectedIdx ? 'true' : 'false');
+
+      const main = document.createElement('div');
+      main.className = 'cmd-row-main';
+
+      const head = document.createElement('div');
+      head.className = 'cmd-row-head';
+
+      const dot = document.createElement('span');
+      dot.className = `cmd-dot${item.dot ? ` ${item.dot}` : ''}`;
+      head.appendChild(dot);
+
+      const title = document.createElement('span');
+      title.className = 'cmd-row-title';
+      title.textContent = item.title;
+      head.appendChild(title);
+      main.appendChild(head);
+
+      if (item.subtitle) {
+        const sub = document.createElement('span');
+        sub.className = 'cmd-row-sub';
+        sub.textContent = item.subtitle;
+        main.appendChild(sub);
+      }
+      row.appendChild(main);
+
+      if (item.chip) {
+        const chip = document.createElement('span');
+        chip.className = 'cmd-chip';
+        chip.textContent = item.chip;
+        row.appendChild(chip);
+      }
+
+      row.addEventListener('mouseenter', () => {
+        selectedIdx = idx;
+        updateSelectedVisuals();
+      });
+      row.addEventListener('click', () => runItem(item));
+      list.appendChild(row);
+    });
+  }
+
+  function openPalette(prefill) {
+    const initial = typeof prefill === 'string'
+      ? prefill
+      : (topSearchInput && topSearchInput.value ? topSearchInput.value : '');
+    scrim.hidden = false;
+    input.value = initial;
+    selectedIdx = 0;
+    renderList(initial);
+    if (typeof input.focus === 'function') input.focus();
+    if (initial && typeof input.select === 'function') input.select();
+  }
+
+  function closePalette() {
+    scrim.hidden = true;
+    if (typeof input.blur === 'function') input.blur();
+  }
+
+  if (topSearchForm) {
+    topSearchForm.addEventListener('click', (e) => {
+      e.preventDefault();
+      openPalette();
+    });
+  }
+  if (topSearchInput) {
+    topSearchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown' || (e.key === 'Enter' && !topSearchInput.value.trim())) {
+        e.preventDefault();
+        openPalette();
+      }
+    });
+  }
+
+  input.addEventListener('input', () => {
+    selectedIdx = 0;
+    renderList(input.value);
+  });
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (items.length > 0) {
+        selectedIdx = (selectedIdx + 1) % items.length;
+        updateSelectedVisuals();
+        const active = list.querySelectorAll('.cmd-row')[selectedIdx];
+        if (active && typeof active.scrollIntoView === 'function') {
+          active.scrollIntoView({ block: 'nearest' });
+        }
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (items.length > 0) {
+        selectedIdx = (selectedIdx - 1 + items.length) % items.length;
+        updateSelectedVisuals();
+        const active = list.querySelectorAll('.cmd-row')[selectedIdx];
+        if (active && typeof active.scrollIntoView === 'function') {
+          active.scrollIntoView({ block: 'nearest' });
+        }
+      }
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (items[selectedIdx]) runItem(items[selectedIdx]);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closePalette();
+    }
+  });
+
+  if (escBtn) {
+    escBtn.addEventListener('click', closePalette);
+  }
+  scrim.addEventListener('click', (e) => {
+    if (e.target === scrim) closePalette();
+  });
+
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'k' || e.key === 'K')) {
+        e.preventDefault();
+        if (scrim.hidden) openPalette();
+        else closePalette();
+        return;
+      }
+      if (e.key === 'Escape' && !scrim.hidden) {
+        e.preventDefault();
+        closePalette();
+        return;
+      }
+      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && scrim.hidden) {
+        const active = document.activeElement;
+        const tag = (active?.tagName || '').toLowerCase();
+        if (tag !== 'input' && tag !== 'textarea' && tag !== 'select' && !active?.isContentEditable) {
+          e.preventDefault();
+          openPalette('');
+        }
+      }
+    });
+  }
+})();
