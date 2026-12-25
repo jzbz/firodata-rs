@@ -295,6 +295,32 @@ function applyLiveHeights(indexedHeight, headerHeight, syncingFlag) {
   }
 }
 
+function fmtUsdPrice(usd) {
+  const n = Number(usd);
+  if (!Number.isFinite(n) || n < 0) return '—';
+  if (n >= 10000) return `$${Math.round(n).toLocaleString('en-US')}`;
+  if (n >= 1) {
+    return `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+  return `$${n.toFixed(4)}`;
+}
+
+function applyLivePrice(firoUsd, firoBtc) {
+  if (typeof document.querySelectorAll !== 'function') return;
+  if (Number.isFinite(firoUsd) && firoUsd > 0) {
+    const text = fmtUsdPrice(firoUsd);
+    for (const el of document.querySelectorAll('[data-firo-usd]')) {
+      el.textContent = text;
+    }
+  }
+  if (Number.isFinite(firoBtc) && firoBtc > 0) {
+    const text = firoBtc.toFixed(8);
+    for (const el of document.querySelectorAll('[data-firo-btc]')) {
+      el.textContent = text;
+    }
+  }
+}
+
 function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/ws`);
@@ -316,6 +342,11 @@ function connectWs() {
           Number(msg.header_height),
           typeof msg.syncing === 'boolean' ? msg.syncing : undefined,
         );
+        if (msg.firo_usd != null || msg.firo_btc != null) {
+          applyLivePrice(Number(msg.firo_usd), Number(msg.firo_btc));
+        }
+      } else if (msg.type === 'price') {
+        applyLivePrice(Number(msg.firo_usd), Number(msg.firo_btc));
       } else if (msg.type === 'new_block') {
         applyLiveHeights(Number(msg.height), undefined, undefined);
         if (mempoolRoot) scheduleMempoolRefresh();

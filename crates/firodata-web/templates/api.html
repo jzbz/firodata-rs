@@ -44,6 +44,13 @@
         </tr>
         <tr>
           <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1/price</td>
+          <td class="text-muted">—</td>
+          <td class="api-desc">Cached multi-source median FIRO/USD, FIRO/BTC, and BTC/USD exchange rates with per-source quotes and staleness metadata</td>
+          <td class="num nowrap"><a class="link mono" href="/api/v1/price">Try</a></td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
           <td class="mono nowrap">/api/v1/blocks</td>
           <td class="mono api-param">?from=&lt;h&gt;&amp;limit=&lt;1..100&gt;</td>
           <td class="api-desc">Paginated block summaries in descending height order (default <code>limit=20</code>)</td>
@@ -194,7 +201,7 @@
           <tr>
             <td class="nowrap"><span class="badge badge-violet">WS</span></td>
             <td class="mono nowrap">/ws</td>
-            <td class="api-desc">Live JSON frames: <code>hello</code>, new blocks, mempool txs, InstantSend locks, and ChainLocks</td>
+            <td class="api-desc">Live JSON frames: <code>hello</code>, new blocks, mempool txs, InstantSend locks, ChainLocks, and <code>price</code> updates</td>
           </tr>
           <tr>
             <td class="nowrap"><span class="badge badge-green">GET</span></td>

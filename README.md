@@ -12,7 +12,7 @@ Pure-Rust **Firo block explorer** and **live P2P network mapper** in a single se
   - Embedded `redb` (`chain.redb` + `crawler.redb`) plus pure-Rust LZ4-compressed flat block segments (`blocks/blk*.dat`) and a rolling 200-block `undo_log` for sub-millisecond reorg rollbacks.
   - All HTML templates (`askama`), CSS, native ES modules, SVG marks, and self-hosted SIL OFL fonts are compiled directly into the single release binary.
 - **API & Real-Time Feeds:**
-  - REST JSON API under `/api/v1/*`, CSV downloads under `/download/address/{addr}.csv`, and live WebSocket stream at `/ws`.
+  - REST JSON API under `/api/v1/*` (including cached multi-source FIRO/USD and FIRO/BTC exchange rates at `/api/v1/price`), CSV downloads under `/download/address/{addr}.csv`, and live WebSocket stream at `/ws`.
   - Tiered per-IP token-bucket rate limiting, CSP, and security headers built in.
 
 ## Workspace Layout
@@ -68,6 +68,10 @@ firodata --data-dir /var/lib/firodata rollback --to-height <height>
 ### Geolocation
 
 By default, the crawler geolocates reachable IPs using the `ip-api.com` batch API cached in `crawler.redb` (7-day TTL, no account or footer attribution required). You can optionally pass local `.mmdb` databases (`--geoip-city` / `--geoip-asn`) for instant offline lookups.
+
+### Exchange Rates
+
+On mainnet (`--network main`), `firodata serve` runs a background price oracle polling public exchange and aggregator endpoints (`mexc`, `biconomy`, `nonkyc`, `coingecko`, `coinpaprika`, `kraken`, `coinbase`, `bitstamp`) every 60 seconds, serving an outlier-filtered median from in-memory cache at `/api/v1/price`, over `/ws` (`price` events), and in the explorer UI. The feed is disabled by default on `test`, `dev`, and `regtest`. Configure it with `--no-price`, `--price`, `--price-sources <csv>`, and `--price-interval-secs <secs>`.
 
 ## Development & Verification
 

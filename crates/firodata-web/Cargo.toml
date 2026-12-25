@@ -21,6 +21,7 @@ firodata-db.workspace = true
 firodata-sync.workspace = true
 hex.workspace = true
 mime_guess.workspace = true
+reqwest.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true

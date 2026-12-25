@@ -3,6 +3,7 @@
 pub mod api;
 pub mod assets;
 pub mod pages;
+pub mod price;
 pub mod ratelimit;
 pub mod state;
 
@@ -13,6 +14,10 @@ use axum::{Extension, Router, middleware};
 use tower_http::compression::CompressionLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 
+pub use price::{
+    DEFAULT_PRICE_POLL_INTERVAL_SECS, MIN_PRICE_POLL_INTERVAL_SECS, PriceConfig, PriceService,
+    PriceSnapshot, PriceSource, parse_price_sources,
+};
 pub use ratelimit::{RateLimitConfig, RateLimiter};
 pub use state::{AppState, Chrome};
 
@@ -71,6 +76,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         // REST JSON API (/api/v1)
         .route("/api/v1", get(api::api_index))
         .route("/api/v1/status", get(api::api_status))
+        .route("/api/v1/price", get(api::api_price))
         .route("/api/v1/blocks", get(api::api_blocks))
         .route("/api/v1/block/{id}", get(api::api_block))
         .route("/api/v1/tx/{txid}", get(api::api_tx))
@@ -165,6 +171,7 @@ mod tests {
             mempool: Arc::new(Mempool::new()),
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            price: None,
             events_tx,
             shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
@@ -243,6 +250,7 @@ mod tests {
             mempool: Arc::new(Mempool::new()),
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            price: None,
             events_tx,
             shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
@@ -401,6 +409,7 @@ mod tests {
             mempool: Arc::new(Mempool::new()),
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(snapshot)),
+            price: None,
             events_tx,
             shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
@@ -531,6 +540,7 @@ mod tests {
             mempool: Arc::new(Mempool::new()),
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            price: None,
             events_tx,
             shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
@@ -620,6 +630,7 @@ mod tests {
             mempool: Arc::new(Mempool::new()),
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(snapshot)),
+            price: None,
             events_tx,
             shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
@@ -717,6 +728,7 @@ mod tests {
             mempool: Arc::new(Mempool::new()),
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            price: None,
             events_tx,
             shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
@@ -827,6 +839,7 @@ mod tests {
             mempool: Arc::new(Mempool::new()),
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            price: None,
             events_tx,
             shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
@@ -908,6 +921,7 @@ mod tests {
             mempool: Arc::new(Mempool::new()),
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            price: None,
             events_tx,
             shutdown: shutdown_rx.clone(),
             network: Network::Mainnet,
@@ -1020,6 +1034,7 @@ mod tests {
             mempool: Arc::new(Mempool::new()),
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            price: None,
             events_tx,
             shutdown: shutdown_rx.clone(),
             network: Network::Mainnet,
@@ -1214,6 +1229,7 @@ mod tests {
             mempool: Arc::new(Mempool::new()),
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::clone(&crawler_snap),
+            price: None,
             events_tx,
             shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
@@ -1466,6 +1482,7 @@ mod tests {
             mempool: Arc::new(Mempool::new()),
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            price: None,
             events_tx,
             shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
@@ -1544,6 +1561,7 @@ mod tests {
             mempool: Arc::new(Mempool::new()),
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            price: None,
             events_tx,
             shutdown: shutdown_rx.clone(),
             network: Network::Mainnet,
@@ -1733,6 +1751,7 @@ mod tests {
             mempool: Arc::new(Mempool::new()),
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            price: None,
             events_tx,
             shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
@@ -1962,5 +1981,374 @@ mod tests {
             }
         }
         assert!(saw_429, "tools endpoints must enforce dedicated rate limit");
+    }
+
+    #[tokio::test]
+    async fn price_endpoint_ws_ui_and_stale_fallback_work_end_to_end() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let parsed =
+            parse_price_sources(&["mexc, biconomy".into(), "coingecko".into(), "mexc".into()])
+                .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                PriceSource::Mexc,
+                PriceSource::Biconomy,
+                PriceSource::CoinGecko
+            ]
+        );
+        assert!(parse_price_sources(&["unknown".into()]).is_err());
+
+        let fail_all = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let mock_router = {
+            let f1 = Arc::clone(&fail_all);
+            let h1 = Arc::clone(&hits);
+            let f2 = Arc::clone(&fail_all);
+            let h2 = Arc::clone(&hits);
+            let f3 = Arc::clone(&fail_all);
+            let h3 = Arc::clone(&hits);
+            let f4 = Arc::clone(&fail_all);
+            let h4 = Arc::clone(&hits);
+            let f5 = Arc::clone(&fail_all);
+            let h5 = Arc::clone(&hits);
+            let f6 = Arc::clone(&fail_all);
+            let h6 = Arc::clone(&hits);
+            Router::new()
+                .route(
+                    "/mexc",
+                    get(move || {
+                        let f = Arc::clone(&f1);
+                        let h = Arc::clone(&h1);
+                        async move {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            if f.load(Ordering::Relaxed) {
+                                return (StatusCode::INTERNAL_SERVER_ERROR, "down").into_response();
+                            }
+                            let body = format!(
+                                r#"{{"symbol":"FIROUSDT","lastPrice":"0.6000","bidPrice":"0.5980","askPrice":"0.6020","volume":"90000","closeTime":{now_ms}}}"#
+                            );
+                            (StatusCode::OK, body).into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/biconomy",
+                    get(move || {
+                        let f = Arc::clone(&f2);
+                        let h = Arc::clone(&h2);
+                        async move {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            if f.load(Ordering::Relaxed) {
+                                return (StatusCode::INTERNAL_SERVER_ERROR, "down").into_response();
+                            }
+                            (
+                                StatusCode::OK,
+                                r#"{"ticker":[{"symbol":"FIRO_USDT","buy":"0.6020","sell":"0.6080","last":"0.6050","vol":"30000"}]}"#,
+                            )
+                                .into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/nonkyc",
+                    get(move || {
+                        let f = Arc::clone(&f3);
+                        let h = Arc::clone(&h3);
+                        async move {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            if f.load(Ordering::Relaxed) {
+                                return (StatusCode::INTERNAL_SERVER_ERROR, "down").into_response();
+                            }
+                            (
+                                StatusCode::OK,
+                                r#"{"ticker_id":"FIRO_USDT","last_price":"0.6100","base_volume":"250","bid":"0.6080","ask":"0.6120"}"#,
+                            )
+                                .into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/coingecko",
+                    get(move || {
+                        let f = Arc::clone(&f4);
+                        let h = Arc::clone(&h4);
+                        async move {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            if f.load(Ordering::Relaxed) {
+                                return (StatusCode::INTERNAL_SERVER_ERROR, "down").into_response();
+                            }
+                            (
+                                StatusCode::OK,
+                                r#"{"zcoin":{"usd":0.6050,"btc":0.00001210},"bitcoin":{"usd":50000.0,"btc":1.0}}"#,
+                            )
+                                .into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/coinpaprika",
+                    get(move || {
+                        let f = Arc::clone(&f5);
+                        let h = Arc::clone(&h5);
+                        async move {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            if f.load(Ordering::Relaxed) {
+                                return (StatusCode::INTERNAL_SERVER_ERROR, "down").into_response();
+                            }
+                            (
+                                StatusCode::OK,
+                                r#"{"id":"firo-firo","quotes":{"USD":{"price":0.6050},"BTC":{"price":0.00001210}}}"#,
+                            )
+                                .into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/kraken",
+                    get(move || {
+                        let f = Arc::clone(&f6);
+                        let h = Arc::clone(&h6);
+                        async move {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            if f.load(Ordering::Relaxed) {
+                                return (StatusCode::INTERNAL_SERVER_ERROR, "down").into_response();
+                            }
+                            (
+                                StatusCode::OK,
+                                r#"{"result":{"XXBTZUSD":{"c":["50000.0","1"]},"USDTZUSD":{"c":["1.0000","1"]}},"error":[]}"#,
+                            )
+                                .into_response()
+                        }
+                    }),
+                )
+        };
+
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_router).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+
+        // 1. Disabled price feed returns 503 and omits FIRO / USD cards from dashboard.
+        let (ev_dis, _) = broadcast::channel(16);
+        let disabled_app = build_router(AppState {
+            store: Arc::clone(&store),
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus::default())),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            price: None,
+            events_tx: ev_dis,
+            shutdown: tokio::sync::watch::channel(false).1,
+            network: Network::Mainnet,
+        });
+        let r_dis = disabled_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/price")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dis.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let dash_dis = disabled_app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let dash_dis_html = String::from_utf8(
+            axum::body::to_bytes(dash_dis.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!dash_dis_html.contains("FIRO / USD"));
+
+        // 2. Enabled feed: cold start returns 503 and triggers zero outbound calls.
+        let base = format!("http://{mock_addr}");
+        let mut cfg = PriceConfig {
+            sources: vec![
+                PriceSource::Mexc,
+                PriceSource::Biconomy,
+                PriceSource::Nonkyc,
+                PriceSource::CoinGecko,
+                PriceSource::CoinPaprika,
+                PriceSource::Kraken,
+            ],
+            https_only: false,
+            ..PriceConfig::default()
+        };
+        cfg.urls.mexc = format!("{base}/mexc");
+        cfg.urls.biconomy = format!("{base}/biconomy");
+        cfg.urls.nonkyc = format!("{base}/nonkyc");
+        cfg.urls.coingecko = format!("{base}/coingecko");
+        cfg.urls.coinpaprika = format!("{base}/coinpaprika");
+        cfg.urls.kraken = format!("{base}/kraken");
+
+        let (events_tx, mut ws_rx) = broadcast::channel(16);
+        let (mut svc, price_snap) = PriceService::new(cfg).unwrap();
+        svc = svc.with_events(events_tx.clone());
+        let app = build_router(AppState {
+            store: Arc::clone(&store),
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus::default())),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            price: Some(Arc::clone(&price_snap)),
+            events_tx,
+            shutdown: tokio::sync::watch::channel(false).1,
+            network: Network::Mainnet,
+        });
+
+        let cold = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/price")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cold.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // 3. Background refresh populates cache and emits LiveEvent::Price.
+        let snap = svc.fetch_once().await;
+        assert!(snap.has_data());
+        let hits_after = hits.load(Ordering::Relaxed);
+        assert_eq!(hits_after, 6);
+
+        let ev = ws_rx.try_recv().expect("expected LiveEvent::Price");
+        let ev_json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(ev_json["type"].as_str(), Some("price"));
+        assert!((ev_json["firo_usd"].as_f64().unwrap() - 0.605).abs() < 1e-6);
+        assert!((ev_json["firo_btc"].as_f64().unwrap() - 0.000_012_1).abs() < 1e-9);
+
+        // 4. GET /api/v1/price serves cached response with zero outbound calls.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/price")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=30")
+        );
+        let pj: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!((pj["firo_usd"].as_f64().unwrap() - 0.605).abs() < 1e-6);
+        assert!((pj["firo_btc"].as_f64().unwrap() - 0.000_012_1).abs() < 1e-9);
+        assert_eq!(pj["stale"].as_bool(), Some(false));
+        assert_eq!(hits.load(Ordering::Relaxed), hits_after);
+
+        // 5. /api/v1 index, /api docs, and Dashboard HTML surface the price endpoint & figures.
+        let idx = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let idx_str = String::from_utf8(
+            axum::body::to_bytes(idx.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(idx_str.contains("/api/v1/price"));
+
+        let docs = app
+            .clone()
+            .oneshot(Request::builder().uri("/api").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let docs_html = String::from_utf8(
+            axum::body::to_bytes(docs.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(docs_html.contains("/api/v1/price"));
+
+        let dash = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let dash_html = String::from_utf8(
+            axum::body::to_bytes(dash.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(dash_html.contains("FIRO / USD"));
+        assert!(dash_html.contains("$0.6050"));
+        assert!(dash_html.contains("0.00001210"));
+
+        // 6. Full outage keeps serving cached prices with stale=true and Cache-Control: no-cache.
+        fail_all.store(true, Ordering::Relaxed);
+        let stale_snap = svc.fetch_once().await;
+        assert!(stale_snap.is_stale());
+
+        let stale_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/price")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_resp.status(), StatusCode::OK);
+        assert_eq!(
+            stale_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let sj: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(stale_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sj["stale"].as_bool(), Some(true));
+        assert!((sj["firo_usd"].as_f64().unwrap() - 0.605).abs() < 1e-6);
+
+        mock_handle.abort();
     }
 }

@@ -13,7 +13,10 @@ use firodata_sync::{
     BlockSyncConfig, LiveEvent, LivePeerPoolConfig, Mempool, SyncConfig, SyncEngine, TxBroadcaster,
     run_live_peer_pool,
 };
-use firodata_web::{AppState, RateLimitConfig, build_router_with_config};
+use firodata_web::{
+    AppState, DEFAULT_PRICE_POLL_INTERVAL_SECS, MIN_PRICE_POLL_INTERVAL_SECS, PriceConfig,
+    PriceService, PriceSource, RateLimitConfig, build_router_with_config, parse_price_sources,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tracing::{error, info, warn};
@@ -112,6 +115,34 @@ enum Command {
         /// Disable background network map crawling (serve existing `crawler.redb` only).
         #[arg(long, alias = "no-crawler")]
         no_crawl: bool,
+
+        /// Disable the background FIRO/USD and FIRO/BTC price feed.
+        #[arg(long, env = "FIRODATA_NO_PRICE", conflicts_with = "price")]
+        no_price: bool,
+
+        /// Force-enable the background FIRO/USD and FIRO/BTC price feed (default: enabled on
+        /// `main` only; off on `test`, `dev`, and `regtest`).
+        #[arg(long, env = "FIRODATA_PRICE", conflicts_with = "no_price")]
+        price: bool,
+
+        /// Comma-separated or repeated exchange/index sources for the price feed
+        /// (`mexc`, `biconomy`, `nonkyc`, `coingecko`, `coinpaprika`, `kraken`, `coinbase`,
+        /// `bitstamp`).
+        #[arg(
+            long,
+            alias = "price-source",
+            env = "FIRODATA_PRICE_SOURCES",
+            value_delimiter = ','
+        )]
+        price_sources: Vec<String>,
+
+        /// Interval in seconds between background price refreshes (minimum 15s).
+        #[arg(
+            long,
+            env = "FIRODATA_PRICE_INTERVAL_SECS",
+            default_value_t = DEFAULT_PRICE_POLL_INTERVAL_SECS
+        )]
+        price_interval_secs: u64,
 
         /// Sustained per-IP requests/sec allowed on `/api/v1/*` endpoints.
         #[arg(long, env = "FIRODATA_API_RPS", default_value_t = 10.0)]
@@ -268,6 +299,10 @@ async fn main() {
             trust_proxy,
             no_sync,
             no_crawl,
+            no_price,
+            price,
+            price_sources,
+            price_interval_secs,
             api_rps,
             api_burst,
             broadcast_rps,
@@ -364,12 +399,51 @@ async fn main() {
                 });
             }
 
+            let price_enabled = !no_price && (price || cli.network == Network::Mainnet);
+            let price_snap = if price_enabled {
+                let sources = if price_sources.is_empty() {
+                    PriceSource::DEFAULT_SOURCES.to_vec()
+                } else {
+                    match parse_price_sources(&price_sources) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            error!("invalid --price-sources: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                };
+                let interval_secs = price_interval_secs.max(MIN_PRICE_POLL_INTERVAL_SECS);
+                let price_cfg = PriceConfig {
+                    sources,
+                    poll_interval: Duration::from_secs(interval_secs),
+                    ..PriceConfig::default()
+                };
+                match PriceService::new(price_cfg) {
+                    Ok((svc, snap)) => {
+                        let svc = svc.with_events(events_tx.clone());
+                        let rx = shutdown_rx.clone();
+                        bg_tasks.spawn(async move {
+                            svc.run_forever(rx).await;
+                            "price_feed"
+                        });
+                        Some(snap)
+                    }
+                    Err(e) => {
+                        error!("failed initializing PriceService: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                None
+            };
+
             let state = AppState {
                 store: Arc::clone(&store),
                 sync_status,
                 mempool,
                 broadcaster,
                 crawler_snap,
+                price: price_snap,
                 events_tx,
                 shutdown: shutdown_rx.clone(),
                 network: cli.network,
@@ -798,5 +872,64 @@ mod tests {
                 "soft RLIMIT_NOFILE must not decrease (before={b}, after={a})"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use clap::Parser;
+
+    use super::{Cli, Command, DEFAULT_PRICE_POLL_INTERVAL_SECS};
+
+    #[test]
+    fn serve_parses_price_flags_and_rejects_conflict() {
+        let cli = Cli::try_parse_from(["firodata", "serve"]).unwrap();
+        match cli.command {
+            Command::Serve {
+                no_price,
+                price,
+                price_sources,
+                price_interval_secs,
+                ..
+            } => {
+                assert!(!no_price);
+                assert!(!price);
+                assert_eq!(price_sources, Vec::<String>::new());
+                assert_eq!(price_interval_secs, DEFAULT_PRICE_POLL_INTERVAL_SECS);
+            }
+            other => panic!("expected Serve, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "firodata",
+            "--network",
+            "test",
+            "serve",
+            "--price",
+            "--price-sources",
+            "mexc,coingecko",
+            "--price-source",
+            "kraken",
+            "--price-interval-secs",
+            "30",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Serve {
+                no_price,
+                price,
+                price_sources,
+                price_interval_secs,
+                ..
+            } => {
+                assert!(!no_price);
+                assert!(price);
+                assert_eq!(price_sources, vec!["mexc", "coingecko", "kraken"]);
+                assert_eq!(price_interval_secs, 30);
+            }
+            other => panic!("expected Serve, got {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["firodata", "serve", "--price", "--no-price"]).is_err());
     }
 }

@@ -48,6 +48,19 @@ pub enum LiveEvent {
         /// Locked transaction ID hex.
         txid: String,
     },
+    /// Exchange rates were refreshed by the background price oracle.
+    Price {
+        /// Aggregated `FIRO/USD` exchange rate.
+        firo_usd: Option<f64>,
+        /// Aggregated `FIRO/BTC` exchange rate.
+        firo_btc: Option<f64>,
+        /// Reference `BTC/USD` exchange rate.
+        btc_usd: Option<f64>,
+        /// Unix timestamp (seconds) of the last successful update.
+        updated_at: u64,
+        /// `true` if any active pair is serving a cached stale quote.
+        stale: bool,
+    },
 }
 
 /// Maximum number of user-submitted transactions retained for P2P `getdata` relay.

@@ -105,6 +105,9 @@
       <div class="row"><span>Indexed</span><span class="v" data-indexed-height>{{ chrome.tip_height }}</span></div>
       <div class="row"><span>Headers</span><span class="v" data-header-height>{{ chrome.header_height }}</span></div>
       <div class="row"><span>Peers</span><span class="v">{{ chrome.peer_count|commas }}</span></div>
+      {% if let Some(usd) = chrome.firo_usd %}
+      <div class="row"><span>FIRO{% if chrome.price_stale %} (cached){% endif %}</span><span class="v" data-firo-usd>{{ usd }}</span></div>
+      {% endif %}
       <div class="row"><span>firodata-rs</span><span class="v">v{{ chrome.version }}</span></div>
     </div>
   </aside>

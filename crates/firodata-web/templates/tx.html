@@ -27,8 +27,8 @@
       <div class="kv"><div class="k">Version / LockTime</div><div class="v mono">v{{ version }} · {{ lock_time }}</div></div>
       <div class="kv"><div class="k">Serialized Size</div><div class="v mono">{{ size|commas }} bytes</div></div>
       <div class="kv"><div class="k">Total Input</div><div class="v mono">{{ total_in_firo }} FIRO</div></div>
-      <div class="kv"><div class="k">Total Output</div><div class="v mono">{{ total_out_firo }} FIRO</div></div>
-      <div class="kv"><div class="k">Fee</div><div class="v mono">{{ fee_firo }} FIRO</div></div>
+      <div class="kv"><div class="k">Total Output</div><div class="v mono">{{ total_out_firo }} FIRO{% if let Some(u) = total_out_usd %} <span class="text-muted">(≈ {{ u }})</span>{% endif %}</div></div>
+      <div class="kv"><div class="k">Fee</div><div class="v mono">{{ fee_firo }} FIRO{% if let Some(u) = fee_usd %} <span class="text-muted">(≈ {{ u }})</span>{% endif %}</div></div>
       <div class="kv"><div class="k">Extra Payload</div><div class="v mono">{{ extra_payload_len|commas }} bytes</div></div>
     </div>
     {% if let Some(extra) = extra_json %}

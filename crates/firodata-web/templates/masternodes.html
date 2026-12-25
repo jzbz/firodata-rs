@@ -12,8 +12,16 @@
 </div>
 
 <div class="kpi-grid">
-  <div class="kpi"><div class="label">Total Masternodes</div><div class="value">{{ mn_total }}</div></div>
-  <div class="kpi"><div class="label">Active (Valid)</div><div class="value text-green">{{ mn_valid }}</div></div>
+  <div class="kpi">
+    <div class="label">Total Masternodes</div>
+    <div class="value">{{ mn_total }}</div>
+    {% if let Some(u) = mn_locked_usd %}<div class="sub">≈ {{ u }} locked</div>{% endif %}
+  </div>
+  <div class="kpi">
+    <div class="label">Active (Valid)</div>
+    <div class="value text-green">{{ mn_valid }}</div>
+    {% if let Some(u) = mn_collateral_usd %}<div class="sub">1,000 FIRO ≈ {{ u }}</div>{% endif %}
+  </div>
   <div class="kpi"><div class="label">PoSe-Banned</div><div class="value text-crimson">{{ mn_banned }}</div></div>
   <div class="kpi"><div class="label">Verified Height</div><div class="value">{{ mn_height }}</div></div>
 </div>

@@ -11,6 +11,8 @@ use firodata_db::{AddrKey, ChainStore, DailyStats, ScriptKind, SparkNameRecord};
 use firodata_sync::{LiveEvent, Mempool, MempoolSnapshot, SyncStatus, TxBroadcaster};
 use tokio::sync::{broadcast, watch};
 
+use crate::price::{PriceSnapshot, fmt_btc_rate, fmt_usd_price};
+
 /// Shared state injected into all Axum route handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -24,6 +26,8 @@ pub struct AppState {
     pub broadcaster: Arc<TxBroadcaster>,
     /// Lock-free network map snapshot.
     pub crawler_snap: Arc<ArcSwap<NetworkSnapshot>>,
+    /// Lock-free FIRO/USD and FIRO/BTC exchange-rate snapshot (`None` when disabled).
+    pub price: Option<Arc<ArcSwap<PriceSnapshot>>>,
     /// Broadcast channel pushing real-time events to `/ws` subscribers.
     pub events_tx: broadcast::Sender<LiveEvent>,
     /// Graceful shutdown signal watched by long-lived `/ws` tasks.
@@ -63,13 +67,36 @@ pub struct Chrome {
     pub og_image_url: String,
     /// Binary version string.
     pub version: &'static str,
+    /// Formatted FIRO/USD price for the sidebar status card (when enabled & available).
+    pub firo_usd: Option<String>,
+    /// Formatted FIRO/BTC rate for the sidebar status card (when enabled & available).
+    pub firo_btc: Option<String>,
+    /// Whether the displayed sidebar price is stale.
+    pub price_stale: bool,
 }
 
 impl AppState {
+    /// Loads the latest cached [`PriceSnapshot`] if the price feed is enabled and has data.
+    #[must_use]
+    pub fn live_price(&self) -> Option<Arc<PriceSnapshot>> {
+        let snap = self.price.as_ref()?.load_full();
+        snap.has_data().then_some(snap)
+    }
+
     /// Builds [`Chrome`] for the given page title and active nav section.
     pub fn chrome(&self, title: impl Into<String>, active_nav: &'static str) -> Chrome {
         let sync = self.sync_status.load();
         let net = self.crawler_snap.load();
+        let price = self.live_price();
+        let firo_usd = price
+            .as_deref()
+            .and_then(PriceSnapshot::firo_usd_price)
+            .map(fmt_usd_price);
+        let firo_btc = price
+            .as_deref()
+            .and_then(PriceSnapshot::firo_btc_price)
+            .map(fmt_btc_rate);
+        let price_stale = price.as_deref().is_some_and(PriceSnapshot::is_stale);
         let net_name = match self.network {
             Network::Mainnet => "Mainnet",
             Network::Testnet => "Testnet",
@@ -94,6 +121,9 @@ impl AppState {
                 crate::assets::asset_url("images/og-card.png")
             ),
             version: env!("APP_BUILD_VERSION"),
+            firo_usd,
+            firo_btc,
+            price_stale,
         }
     }
 }

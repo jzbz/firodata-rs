@@ -20,11 +20,15 @@ use firodata_db::{AddrKey, BlockMeta, ScriptKind};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
+use crate::price::{PriceSnapshot, fmt_btc_rate, fmt_sat_usd, fmt_usd_price};
 use crate::state::{
     AppState, Chrome, WebCaches, build_svg_series, contains_ascii_ci, difficulty_from_bits,
     fmt_firo, fmt_firo_short, fmt_firo_signed, fmt_firo_signed_plain, fmt_float, fmt_int, fmt_utc,
     json_for_html_script_single_pass, script_kind_label, short_hash, tx_type_label,
 };
+
+/// Firo masternode collateral in satoshis (1,000 FIRO).
+const MASTERNODE_COLLATERAL_SAT: u64 = 1_000 * 100_000_000;
 
 async fn run_blocking(f: impl FnOnce() -> Response + Send + 'static) -> Response {
     match tokio::task::spawn_blocking(f).await {
@@ -173,6 +177,13 @@ struct DashboardTemplate {
     mempool_islocks: usize,
     spark_mints: String,
     spark_spends: String,
+    price_usd: Option<String>,
+    price_btc: Option<String>,
+    price_stale: bool,
+    price_usd_sources: usize,
+    price_btc_sub: String,
+    market_cap_usd: Option<String>,
+    mn_collateral_usd: Option<String>,
     blocks: Vec<BlockRow>,
     mempool_txs: Vec<MempoolRow>,
     top_countries: Vec<RankedCount>,
@@ -225,6 +236,32 @@ fn dashboard_blocking(state: &AppState) -> Response {
     let net = state.crawler_snap.load();
     let top_countries: Vec<RankedCount> = net.summary.countries.iter().take(8).cloned().collect();
 
+    let price = state.live_price();
+    let firo_usd_num = price.as_deref().and_then(PriceSnapshot::firo_usd_price);
+    let price_usd = firo_usd_num.map(fmt_usd_price);
+    let price_usd_sources = price
+        .as_deref()
+        .and_then(|p| p.firo_usd.as_ref())
+        .map_or(0, |q| q.sources.len());
+    let price_btc_quote = price.as_deref().and_then(|p| p.firo_btc.as_ref());
+    let price_btc = price_btc_quote.map(|q| fmt_btc_rate(q.price));
+    let price_btc_sub = match price_btc_quote {
+        Some(q) if q.derived == Some(true) => "Derived via BTC/USD".to_string(),
+        Some(q) => {
+            let n = q.sources.len();
+            format!(
+                "Median of {n} {}",
+                if n == 1 { "source" } else { "sources" }
+            )
+        }
+        None => String::new(),
+    };
+    let price_stale = price.as_deref().is_some_and(PriceSnapshot::is_stale);
+    let market_cap_usd = firo_usd_num
+        .filter(|_| summary.total_issued_sat > 0)
+        .map(|u| fmt_sat_usd(summary.total_issued_sat, u));
+    let mn_collateral_usd = firo_usd_num.map(|u| fmt_sat_usd(MASTERNODE_COLLATERAL_SAT, u));
+
     let tmpl = DashboardTemplate {
         chrome: state.chrome("Dashboard", "dashboard"),
         best_height: tip.map_or_else(|| "—".into(), |h| fmt_int(u64::from(h))),
@@ -242,6 +279,13 @@ fn dashboard_blocking(state: &AppState) -> Response {
         mempool_islocks: mp.islock_count,
         spark_mints: fmt_int(summary.total_spark_mints),
         spark_spends: fmt_int(summary.total_spark_spends),
+        price_usd,
+        price_btc,
+        price_stale,
+        price_usd_sources,
+        price_btc_sub,
+        market_cap_usd,
+        mn_collateral_usd,
         blocks,
         mempool_txs,
         top_countries,
@@ -538,7 +582,9 @@ struct TxDetailTemplate {
     size: usize,
     total_in_firo: String,
     total_out_firo: String,
+    total_out_usd: Option<String>,
     fee_firo: String,
+    fee_usd: Option<String>,
     extra_payload_len: usize,
     extra_json: Option<String>,
     inputs: Vec<TxInView>,
@@ -652,6 +698,14 @@ fn tx_detail_blocking(state: &AppState, txid_str: &str) -> Response {
 
     let extra_json = decode_extra_payload_pretty(&tx);
     let size = serialized_size(&tx);
+    let firo_usd_num = state
+        .live_price()
+        .as_deref()
+        .and_then(PriceSnapshot::firo_usd_price);
+    let total_out_usd = firo_usd_num.map(|u| fmt_sat_usd(total_out, u));
+    let fee_usd = firo_usd_num
+        .filter(|_| fee > 0)
+        .map(|u| fmt_sat_usd(fee, u));
 
     let tmpl = TxDetailTemplate {
         chrome: state.chrome(format!("Tx {}", short_hash(&txid.to_string())), "mempool"),
@@ -666,7 +720,9 @@ fn tx_detail_blocking(state: &AppState, txid_str: &str) -> Response {
         size,
         total_in_firo: fmt_firo(total_in),
         total_out_firo: fmt_firo(total_out),
+        total_out_usd,
         fee_firo: fmt_firo(fee),
+        fee_usd,
         extra_payload_len: tx.extra_payload.len(),
         extra_json,
         inputs,
@@ -812,6 +868,7 @@ struct AddressTemplate {
     kind_label: &'static str,
     is_exchange: bool,
     balance_firo: String,
+    balance_usd: Option<String>,
     received_firo: String,
     spent_firo: String,
     tx_count: String,
@@ -878,12 +935,19 @@ fn address_page_blocking(state: &AppState, addr_str: &str, q: &AddrQuery) -> Res
         TransparentAddressKind::Exchange(_) => ("Exchange (EXX)", true),
     };
 
+    let balance_usd = state
+        .live_price()
+        .as_deref()
+        .and_then(PriceSnapshot::firo_usd_price)
+        .map(|u| fmt_sat_usd(totals.balance_sat, u));
+
     let tmpl = AddressTemplate {
         chrome: state.chrome(format!("Address {}", short_hash(addr_str)), "blocks"),
         address: addr.to_string(),
         kind_label,
         is_exchange,
         balance_firo: fmt_firo(totals.balance_sat),
+        balance_usd,
         received_firo: fmt_firo(totals.received_sat),
         spent_firo: fmt_firo(totals.spent_sat),
         tx_count: fmt_int(totals.tx_count),
@@ -1248,6 +1312,8 @@ struct MasternodesTemplate {
     mn_valid: String,
     mn_banned: String,
     mn_height: String,
+    mn_collateral_usd: Option<String>,
+    mn_locked_usd: Option<String>,
     quorums: Vec<QuorumRow>,
     mns: Vec<MnRow>,
 }
@@ -1299,6 +1365,18 @@ fn masternodes_page_blocking(state: &AppState) -> Response {
         })
         .collect();
 
+    let firo_usd_num = state
+        .live_price()
+        .as_deref()
+        .and_then(PriceSnapshot::firo_usd_price);
+    let mn_collateral_usd = firo_usd_num.map(|u| fmt_sat_usd(MASTERNODE_COLLATERAL_SAT, u));
+    let mn_locked_usd = firo_usd_num.filter(|_| summary.mn_total > 0).map(|u| {
+        fmt_sat_usd(
+            u64::from(summary.mn_total).saturating_mul(MASTERNODE_COLLATERAL_SAT),
+            u,
+        )
+    });
+
     render_html(&MasternodesTemplate {
         chrome: state.chrome("Masternodes", "masternodes"),
         mn_total: fmt_int(u64::from(summary.mn_total)),
@@ -1307,6 +1385,8 @@ fn masternodes_page_blocking(state: &AppState) -> Response {
         mn_height: summary
             .mn_list_height
             .map_or_else(|| "—".into(), |h| fmt_int(u64::from(h))),
+        mn_collateral_usd,
+        mn_locked_usd,
         quorums,
         mns,
     })
@@ -1725,6 +1805,9 @@ mod tests {
             logo_url: "/public/images/firo.svg".to_string(),
             og_image_url: "https://data.firo.one/public/images/og-card.png".to_string(),
             version: "0.1.0",
+            firo_usd: None,
+            firo_btc: None,
+            price_stale: false,
         }
     }
 

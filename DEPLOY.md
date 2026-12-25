@@ -8,6 +8,7 @@ Turnkey production deployment guide for Debian / Ubuntu Linux VPS hosts (`amd64`
                  (TLS, auto)          (HTTP, loopback)
 Internet ──────► Caddy ─────────────► firodata ──┬─► Firo P2P network (:8168)
 :443             :443                 :7777      ├─► ip-api.com (cached geo, or local .mmdb)
+                                                 ├─► Public exchange APIs (cached FIRO/USD & FIRO/BTC)
                                                  └─► /var/lib/firodata (redb + LZ4 blocks)
 ```
 
@@ -148,3 +149,4 @@ Pass via `--extra-args` on `deploy.sh` or edit `/etc/default/firodata` and resta
 - Tor v3 `.onion` probing is **enabled by default** via the embedded pure-Rust Arti client (state/cache under `/var/lib/firodata/arti`). Pass `--no-tor` (or `FIRODATA_NO_TOR=true`) to disable Tor probing, or `--socks5 127.0.0.1:9050` to use an external Tor daemon instead.
 - `--geoip-city /path/to/City.mmdb --geoip-asn /path/to/ASN.mmdb` — switch from cached `ip-api.com` batch lookups to local offline `.mmdb` databases. (The free `ip-api.com` batch endpoint requires plaintext HTTP and responses are sanitized with redirects disabled; use local `.mmdb` files if you do not want outbound plaintext GeoIP queries.)
 - `--trust-proxy` (`FIRODATA_TRUST_PROXY=true`) — trusts reverse-proxy-overwritten `X-Real-IP` headers for per-IP rate limiting and WebSocket connection caps (`X-Forwarded-For` is ignored to prevent client spoofing).
+- Price oracle (`GET /api/v1/price`, `/ws` `price` events, and UI USD/BTC displays) is **enabled by default on `main` only** (disabled on `test`, `dev`, and `regtest`). Pass `--no-price` (`FIRODATA_NO_PRICE=true`) to disable outbound exchange polling completely, `--price` (`FIRODATA_PRICE=true`) to force-enable on non-mainnet, `--price-sources mexc,biconomy,nonkyc,coingecko,coinpaprika,kraken,coinbase,bitstamp` (`FIRODATA_PRICE_SOURCES`) to choose specific sources, or `--price-interval-secs 60` (`FIRODATA_PRICE_INTERVAL_SECS`, minimum 15s) to tune the refresh cadence.

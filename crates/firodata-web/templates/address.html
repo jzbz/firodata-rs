@@ -12,7 +12,11 @@
 </div>
 
 <div class="kpi-grid">
-  <div class="kpi"><div class="label">Current Balance</div><div class="value">{{ balance_firo }} <span class="text-muted" style="font-size:13px">FIRO</span></div></div>
+  <div class="kpi">
+    <div class="label">Current Balance</div>
+    <div class="value">{{ balance_firo }} <span class="text-muted" style="font-size:13px">FIRO</span></div>
+    {% if let Some(u) = balance_usd %}<div class="sub">≈ {{ u }}</div>{% endif %}
+  </div>
   <div class="kpi"><div class="label">Total Received</div><div class="value">{{ received_firo }}</div></div>
   <div class="kpi"><div class="label">Total Spent</div><div class="value">{{ spent_firo }}</div></div>
   <div class="kpi"><div class="label">Transactions / UTXOs</div><div class="value">{{ tx_count }} <span class="text-muted" style="font-size:14px">/ {{ utxo_count }}</span></div></div>

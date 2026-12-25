@@ -75,6 +75,7 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
         "endpoints": [
             { "method": "GET",  "path": "/api/v1",                      "description": "API endpoint index" },
             { "method": "GET",  "path": "/api/v1/status",               "description": "Chain, mempool, and network-map health summary" },
+            { "method": "GET",  "path": "/api/v1/price",                "description": "Cached multi-source FIRO/USD and FIRO/BTC exchange rates" },
             { "method": "GET",  "path": "/api/v1/blocks",               "query": "from=<height>&limit=<1..100>", "description": "Paginated block summaries" },
             { "method": "GET",  "path": "/api/v1/block/{id}",           "description": "Block header metadata and txids (height, hash, or 'best')" },
             { "method": "GET",  "path": "/api/v1/tx/{txid}",            "description": "Confirmed or mempool transaction details and decoded payload" },
@@ -94,6 +95,36 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
         ]
     }))
     .into_response()
+}
+
+/// `GET /api/v1/price` — returns cached multi-source FIRO/USD and FIRO/BTC exchange rates.
+pub async fn api_price(State(state): State<AppState>) -> Response {
+    let Some(price_slot) = &state.price else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "price feed disabled" })),
+        )
+            .into_response();
+    };
+    let snap = price_slot.load();
+    let Some(body) = snap.to_api_response() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "price data not yet available" })),
+        )
+            .into_response();
+    };
+    let cache_control = if body.stale {
+        HeaderValue::from_static("no-cache")
+    } else {
+        HeaderValue::from_static("public, max-age=30")
+    };
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, cache_control)],
+        Json(body),
+    )
+        .into_response()
 }
 
 /// `GET /api/v1/status` — returns chain, mempool, and network-map health summary.
@@ -856,12 +887,16 @@ async fn handle_ws(
     let mut shutdown = state.shutdown.clone();
     // Send an immediate hello frame with current heights and sync state.
     let sync = state.sync_status.load();
+    let price = state.live_price();
     let hello = json!({
         "type": "hello",
         "network": state.network.network_id(),
         "indexed_height": sync.indexed_height,
         "header_height": sync.header_height,
         "syncing": sync.syncing,
+        "firo_usd": price.as_deref().and_then(crate::price::PriceSnapshot::firo_usd_price),
+        "firo_btc": price.as_deref().and_then(crate::price::PriceSnapshot::firo_btc_price),
+        "price_stale": price.as_deref().is_some_and(crate::price::PriceSnapshot::is_stale),
     });
     if !send_ws_timed(
         &mut socket,
