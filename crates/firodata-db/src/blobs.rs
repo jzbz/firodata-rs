@@ -4,10 +4,17 @@
 //! bloat during IBD and keeps the indexed B-trees hot in RAM while still
 //! providing sub-millisecond random access to any historical block or tx.
 
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(not(unix))]
+use std::io::Read;
+use std::io::{Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use firo::primitives::encoding::Encodable;
 use firo::{Block, Network};
@@ -42,6 +49,9 @@ const MAX_RETAINED_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
 /// Target capacity to shrink oversized scratch buffers back down to (256 KiB).
 const SHRINK_SCRATCH_TARGET_BYTES: usize = 256 * 1024;
 
+/// Maximum cached read-only segment file descriptors held by [`BlockBlobStore`].
+const MAX_CACHED_READ_FDS: usize = 16;
+
 /// Pre-serialized and pre-compressed block blob ready for batched append to [`BlockBlobStore`].
 ///
 /// Building `PreparedBlob` values on worker threads moves consensus serialization and LZ4
@@ -63,31 +73,14 @@ impl PreparedBlob {
 
     /// Compresses `raw` block bytes with LZ4 whenever compression shrinks the payload.
     pub fn from_raw_bytes(raw: &[u8]) -> Result<Self> {
-        let raw_len = u32::try_from(raw.len())
-            .map_err(|_| DbError::Invariant("raw block exceeds 4 GiB".into()))?;
-        let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
-        let mut comp = vec![0u8; max_out];
-        let comp_len = lz4_flex::block::compress_into(raw, &mut comp)
-            .map_err(|e| DbError::Invariant(format!("lz4 compress_into failed: {e}")))?;
-        let (codec, payload) = if comp_len < raw.len() {
-            comp.truncate(comp_len);
-            if comp.capacity().saturating_sub(comp_len) > 4096 {
-                comp.shrink_to_fit();
-            }
-            (CODEC_LZ4, comp)
-        } else {
-            (CODEC_RAW, raw.to_vec())
-        };
-        let _ = u32::try_from(payload.len())
-            .map_err(|_| DbError::Invariant("block payload exceeds 4 GiB".into()))?;
-        Ok(Self {
-            codec,
-            payload,
-            raw_len,
-        })
+        Self::from_raw_cow(Cow::Borrowed(raw))
     }
 
     fn from_raw_vec(raw: Vec<u8>) -> Result<Self> {
+        Self::from_raw_cow(Cow::Owned(raw))
+    }
+
+    fn from_raw_cow(raw: Cow<'_, [u8]>) -> Result<Self> {
         let raw_len = u32::try_from(raw.len())
             .map_err(|_| DbError::Invariant("raw block exceeds 4 GiB".into()))?;
         let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
@@ -101,7 +94,7 @@ impl PreparedBlob {
             }
             (CODEC_LZ4, comp)
         } else {
-            (CODEC_RAW, raw)
+            (CODEC_RAW, raw.into_owned())
         };
         let _ = u32::try_from(payload.len())
             .map_err(|_| DbError::Invariant("block payload exceeds 4 GiB".into()))?;
@@ -131,6 +124,8 @@ struct WriterState {
 pub struct BlockBlobStore {
     dir: PathBuf,
     writer: Mutex<WriterState>,
+    read_fds: Mutex<VecDeque<(u32, Arc<File>)>>,
+    sync_calls: AtomicU64,
 }
 
 impl BlockBlobStore {
@@ -171,6 +166,8 @@ impl BlockBlobStore {
                 raw_scratch: Vec::new(),
                 comp_scratch: Vec::new(),
             }),
+            read_fds: Mutex::new(VecDeque::with_capacity(MAX_CACHED_READ_FDS)),
+            sync_calls: AtomicU64::new(0),
         })
     }
 
@@ -309,7 +306,47 @@ impl BlockBlobStore {
             .map_err(|_| DbError::Invariant("block blob writer mutex poisoned".into()))?;
         guard.file.flush()?;
         guard.file.sync_data()?;
+        self.sync_calls.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Returns the number of `sync()` calls completed since this store was opened.
+    #[cfg(test)]
+    pub(crate) fn sync_count(&self) -> u64 {
+        self.sync_calls.load(Ordering::Relaxed)
+    }
+
+    fn invalidate_readers_from(&self, min_file_id: u32) {
+        if let Ok(mut cache) = self.read_fds.lock() {
+            cache.retain(|(id, _)| *id < min_file_id);
+        }
+    }
+
+    #[cfg(unix)]
+    fn reader_for(&self, file_id: u32) -> Result<Arc<File>> {
+        if let Ok(mut cache) = self.read_fds.lock()
+            && let Some(pos) = cache.iter().position(|(id, _)| *id == file_id)
+        {
+            let entry = cache.remove(pos).expect("position verified");
+            let handle = Arc::clone(&entry.1);
+            cache.push_back(entry);
+            return Ok(handle);
+        }
+        let path = segment_path(&self.dir, file_id);
+        let handle = Arc::new(File::open(&path)?);
+        if let Ok(mut cache) = self.read_fds.lock() {
+            if let Some(pos) = cache.iter().position(|(id, _)| *id == file_id) {
+                let entry = cache.remove(pos).expect("position verified");
+                let existing = Arc::clone(&entry.1);
+                cache.push_back(entry);
+                return Ok(existing);
+            }
+            if cache.len() >= MAX_CACHED_READ_FDS {
+                cache.pop_front();
+            }
+            cache.push_back((file_id, Arc::clone(&handle)));
+        }
+        Ok(handle)
     }
 
     /// Returns the active writer cursor `(file_id, byte_offset)`.
@@ -375,6 +412,7 @@ impl BlockBlobStore {
         }
 
         let mut reclaimed = 0u64;
+        self.invalidate_readers_from(target_file_id);
         for (_, path, len) in higher_segments {
             fs::remove_file(&path)?;
             reclaimed = reclaimed.saturating_add(len);
@@ -384,25 +422,39 @@ impl BlockBlobStore {
             guard.file.set_len(target_offset)?;
             guard.file.seek(SeekFrom::Start(target_offset))?;
             guard.file.sync_data()?;
+            self.sync_calls.fetch_add(1, Ordering::Relaxed);
             reclaimed = reclaimed.saturating_add(current_len - target_offset);
         } else if switched {
             guard.file.seek(SeekFrom::Start(target_offset))?;
         }
         guard.offset = target_offset;
+        self.invalidate_readers_from(target_file_id);
 
         Ok(reclaimed)
     }
 
     /// Reads and decompresses the raw block bytes at `ptr`.
     pub fn read_raw_bytes(&self, ptr: BlockBlobPtr) -> Result<Vec<u8>> {
-        let path = segment_path(&self.dir, ptr.file_id);
-        let mut file = File::open(&path)?;
-        file.seek(SeekFrom::Start(ptr.offset))?;
+        let total_len = RECORD_HEADER_BYTES
+            .checked_add(ptr.compressed_len as usize)
+            .ok_or_else(|| DbError::Invariant("blob record size overflow".into()))?;
+        let mut buf = vec![0u8; total_len];
 
-        let mut header = [0u8; RECORD_HEADER_BYTES];
-        file.read_exact(&mut header)?;
-        let codec = header[0];
-        let stored_len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]);
+        #[cfg(unix)]
+        {
+            let file = self.reader_for(ptr.file_id)?;
+            file.read_exact_at(&mut buf, ptr.offset)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let path = segment_path(&self.dir, ptr.file_id);
+            let mut file = File::open(&path)?;
+            file.seek(SeekFrom::Start(ptr.offset))?;
+            file.read_exact(&mut buf)?;
+        }
+
+        let codec = buf[0];
+        let stored_len = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
         if stored_len != ptr.compressed_len {
             return Err(DbError::Invariant(format!(
                 "blob length mismatch at file {} offset {}: expected {}, got {}",
@@ -410,12 +462,16 @@ impl BlockBlobStore {
             )));
         }
 
-        let mut payload = vec![0u8; stored_len as usize];
-        file.read_exact(&mut payload)?;
-
         match codec {
-            CODEC_RAW => Ok(payload),
-            CODEC_LZ4 => Ok(lz4_flex::block::decompress(&payload, ptr.raw_len as usize)?),
+            CODEC_RAW => {
+                buf.copy_within(RECORD_HEADER_BYTES.., 0);
+                buf.truncate(stored_len as usize);
+                Ok(buf)
+            }
+            CODEC_LZ4 => Ok(lz4_flex::block::decompress(
+                &buf[RECORD_HEADER_BYTES..],
+                ptr.raw_len as usize,
+            )?),
             other => Err(DbError::Invariant(format!("unknown blob codec {other}"))),
         }
     }
@@ -595,6 +651,13 @@ mod tests {
         let ptr2 = store.append_raw_bytes(second).unwrap();
         let (_, offset2) = store.cursor().unwrap();
         assert!(offset2 > offset1);
+
+        // Warm the reader FD cache and verify sync counter before truncation.
+        assert_eq!(store.read_raw_bytes(ptr1).unwrap(), first);
+        assert_eq!(store.read_raw_bytes(ptr2).unwrap(), second);
+        let syncs_before = store.sync_count();
+        store.sync().unwrap();
+        assert_eq!(store.sync_count(), syncs_before + 1);
 
         let orphan_seg = segment_path(dir.path(), 1);
         fs::write(&orphan_seg, b"orphaned segment bytes").unwrap();

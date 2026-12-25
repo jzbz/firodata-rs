@@ -6,7 +6,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use firo::evo::{FinalCommitment, SimplifiedMnList};
@@ -30,7 +30,7 @@ use crate::types::{
 pub const MAX_UNDO_DEPTH: u32 = 200;
 
 /// Schema version stored in `meta["schema_version"]`.
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 const META_KEY_SCHEMA: &str = "schema_version";
 const META_KEY_NETWORK: &str = "network";
 const META_KEY_SUMMARY: &str = "chain_summary";
@@ -62,7 +62,7 @@ const UTXOS: TableDefinition<OutPointKey<'_>, &[u8]> = TableDefinition::new("utx
 const SPENT_BY: TableDefinition<OutPointKey<'_>, OutPointKey<'_>> =
     TableDefinition::new("spent_by");
 const ADDR_SUMMARY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("addr_summary");
-const ADDR_TXS: TableDefinition<(&[u8], u32, u32), i64> = TableDefinition::new("addr_txs");
+const ADDR_TXS: TableDefinition<(&[u8], u32, u32), &[u8]> = TableDefinition::new("addr_txs");
 const ADDR_UTXOS: TableDefinition<(&[u8], &[u8], u32), u64> = TableDefinition::new("addr_utxos");
 const SPARK_EVENTS: TableDefinition<(u32, u32), &[u8]> = TableDefinition::new("spark_events");
 const SPARK_NAMES: TableDefinition<&str, &[u8]> = TableDefinition::new("spark_names");
@@ -74,6 +74,25 @@ const UNDO_LOG: TableDefinition<u32, &[u8]> = TableDefinition::new("undo_log");
 fn spark_params() -> &'static SparkParams {
     static PARAMS: OnceLock<SparkParams> = OnceLock::new();
     PARAMS.get_or_init(SparkParams::default_params)
+}
+
+fn encode_addr_tx_val(delta: i64, txid: &[u8; 32]) -> [u8; 40] {
+    let mut out = [0u8; 40];
+    out[..8].copy_from_slice(&delta.to_le_bytes());
+    out[8..40].copy_from_slice(txid);
+    out
+}
+
+fn decode_addr_tx_val(bytes: &[u8]) -> Result<(i64, Txid)> {
+    if bytes.len() != 40 {
+        return Err(DbError::Invariant(format!(
+            "corrupt addr_txs value length {} (expected 40)",
+            bytes.len()
+        )));
+    }
+    let delta = i64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+    let txid: [u8; 32] = bytes[8..40].try_into().expect("32 bytes");
+    Ok((delta, Txid::from_bytes(txid)))
 }
 
 fn encode<T: serde::Serialize>(val: &T) -> Result<Vec<u8>> {
@@ -169,6 +188,9 @@ pub struct ChainStore {
     write_gen: AtomicU64,
     quorum_gen: AtomicU64,
     quorum_cache: RwLock<Option<(u64, Arc<[QuorumRecord]>)>>,
+    /// Set whenever blocks are appended to `blocks/blkNNNNN.dat` without syncing, so any
+    /// subsequent durable `redb` commit syncs blobs before persisting pointers.
+    blobs_dirty: AtomicBool,
 }
 
 impl ChainStore {
@@ -188,6 +210,7 @@ impl ChainStore {
             write_gen: AtomicU64::new(1),
             quorum_gen: AtomicU64::new(1),
             quorum_cache: RwLock::new(None),
+            blobs_dirty: AtomicBool::new(false),
         };
         store.init_tables()?;
         store.reconcile_blob_tail()?;
@@ -213,7 +236,7 @@ impl ChainStore {
         {
             if ver != SCHEMA_VERSION {
                 return Err(DbError::Invariant(format!(
-                    "unsupported chain.redb schema version {ver} (expected {SCHEMA_VERSION})"
+                    "unsupported chain.redb schema version {ver} (expected {SCHEMA_VERSION}); remove old data and re-sync"
                 )));
             }
             if let Some(stored_net) = meta
@@ -291,6 +314,25 @@ impl ChainStore {
         Ok(reclaimed)
     }
 
+    /// Syncs the block blob segment file if any prior non-durable block batch wrote unsynced
+    /// bytes. Must be called while holding `redb`'s write transaction before a durable `commit()`
+    /// so no interleaved `Durability::None` commit can slip in before the flush.
+    fn sync_blobs_if_dirty(&self) -> Result<()> {
+        if self.blobs_dirty.swap(false, Ordering::AcqRel)
+            && let Err(e) = self.blobs.sync()
+        {
+            self.blobs_dirty.store(true, Ordering::Release);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Returns the number of `BlockBlobStore::sync()` calls performed so far (test helper).
+    #[cfg(test)]
+    pub(crate) fn blob_sync_count(&self) -> u64 {
+        self.blobs.sync_count()
+    }
+
     /// Returns the Firo network this store is configured for.
     #[inline]
     pub const fn network(&self) -> Network {
@@ -344,7 +386,7 @@ impl ChainStore {
             if let Some(ver) = existing_ver {
                 if ver != SCHEMA_VERSION {
                     return Err(DbError::Invariant(format!(
-                        "unsupported chain.redb schema version {ver} (expected {SCHEMA_VERSION})"
+                        "unsupported chain.redb schema version {ver} (expected {SCHEMA_VERSION}); remove old data and re-sync"
                     )));
                 }
                 let existing_net = meta
@@ -453,15 +495,19 @@ impl ChainStore {
 
             meta.insert(META_KEY_SUMMARY, encode_into(&summary, &mut scratch)?)?;
         }
+        if durable {
+            self.sync_blobs_if_dirty()?;
+        }
         txn.commit()?;
         self.bump_write_gen();
         Ok(())
     }
 
     /// Persists all prior [`redb::Durability::None`] transactions to disk via an empty durable
-    /// `redb` commit.
+    /// `redb` commit (syncing any pending block blobs first).
     pub fn flush_durable(&self) -> Result<()> {
         let txn = self.db.begin_write()?;
+        self.sync_blobs_if_dirty()?;
         txn.commit()?;
         Ok(())
     }
@@ -469,8 +515,11 @@ impl ChainStore {
     /// Syncs the block blob segment file and persists all prior [`redb::Durability::None`]
     /// transactions to disk, guaranteeing `chain.redb` never references unflushed blob bytes.
     pub fn flush_durable_with_blobs(&self) -> Result<()> {
+        let txn = self.db.begin_write()?;
         self.blobs.sync()?;
-        self.flush_durable()
+        self.blobs_dirty.store(false, Ordering::Release);
+        txn.commit()?;
+        Ok(())
     }
 
     /// Removes stored headers strictly above `keep_height` (used when switching to a better fork).
@@ -507,6 +556,7 @@ impl ChainStore {
                 meta.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
             }
         }
+        self.sync_blobs_if_dirty()?;
         txn.commit()?;
         if removed > 0 {
             self.bump_write_gen();
@@ -688,6 +738,9 @@ impl ChainStore {
             let blob_ptrs = self.blobs.append_prepared_refs(&blob_refs)?;
             if durable {
                 self.blobs.sync()?;
+                self.blobs_dirty.store(false, Ordering::Release);
+            } else {
+                self.blobs_dirty.store(true, Ordering::Release);
             }
 
             let mut batch_txids: HashSet<[u8; 32]> = HashSet::with_capacity(total_txs);
@@ -913,7 +966,7 @@ impl ChainStore {
                             });
                             overlay
                                 .addr_txs
-                                .insert_fresh((ak, *height, tx_index), clamped);
+                                .insert_fresh((ak, *height, tx_index), (clamped, txid_bytes));
                             block_addr_deltas
                                 .entry(ak)
                                 .or_default()
@@ -1188,6 +1241,7 @@ impl ChainStore {
     /// Atomically rolls back indexed blocks above `target_height` using `undo_log`.
     pub fn rollback_to_height(&self, target_height: u32) -> Result<ChainSummary> {
         let txn = self.db.begin_write()?;
+        let mut mn_cleared = false;
         let final_summary = {
             let mut meta_tbl = txn.open_table(META)?;
             let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
@@ -1202,6 +1256,8 @@ impl ChainStore {
             let mut spark_names_tbl = txn.open_table(SPARK_NAMES)?;
             let mut chart_daily_tbl = txn.open_table(CHART_DAILY)?;
             let mut undo_tbl = txn.open_table(UNDO_LOG)?;
+            let mut mn_tbl = txn.open_table(MASTERNODES)?;
+            let mut q_tbl = txn.open_table(LLMQ_QUORUMS)?;
 
             let mut summary: ChainSummary = meta_tbl
                 .get(META_KEY_SUMMARY)?
@@ -1419,12 +1475,36 @@ impl ChainStore {
                 .is_some_and(|mn_h| mn_h > target_height)
             {
                 summary.mn_list_height = None;
+                summary.mn_total = 0;
+                summary.mn_valid = 0;
                 let _ = meta_tbl.remove(META_KEY_MN_LIST_HASH)?;
+                let old_mn_keys: Vec<Vec<u8>> = mn_tbl
+                    .iter()?
+                    .map(|r| r.map(|(k, _)| k.value().to_vec()))
+                    .collect::<std::result::Result<_, _>>()?;
+                for k in old_mn_keys {
+                    mn_tbl.remove(k.as_slice())?;
+                }
+                let old_q_keys: Vec<(u8, Vec<u8>)> = q_tbl
+                    .iter()?
+                    .map(|r| r.map(|(k, _)| (k.value().0, k.value().1.to_vec())))
+                    .collect::<std::result::Result<_, _>>()?;
+                for (qt, qh) in old_q_keys {
+                    q_tbl.remove((qt, qh.as_slice()))?;
+                }
+                mn_cleared = true;
             }
             meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
             summary
         };
+        self.sync_blobs_if_dirty()?;
         txn.commit()?;
+        if mn_cleared {
+            let new_qgen = self.quorum_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            if let Ok(mut guard) = self.quorum_cache.write() {
+                *guard = Some((new_qgen, Arc::from([])));
+            }
+        }
         self.bump_write_gen();
         let _ = self.reconcile_blob_tail();
         Ok(final_summary)
@@ -1448,14 +1528,25 @@ impl ChainStore {
             let mut meta_tbl = txn.open_table(META)?;
 
             // Clear stale MN entries and write the verified snapshot.
-            let old_keys: Vec<Vec<u8>> = mn_tbl
-                .iter()?
-                .map(|r| r.map(|(k, _)| k.value().to_vec()))
-                .collect::<std::result::Result<_, _>>()?;
-            for k in old_keys {
+            let mut old_keys_32: Vec<[u8; 32]> = Vec::new();
+            let mut old_keys_other: Vec<Vec<u8>> = Vec::new();
+            for item in mn_tbl.iter()? {
+                let (k, _) = item?;
+                let bytes = k.value();
+                if let Ok(arr) = <[u8; 32]>::try_from(bytes) {
+                    old_keys_32.push(arr);
+                } else {
+                    old_keys_other.push(bytes.to_vec());
+                }
+            }
+            for k in &old_keys_32 {
+                mn_tbl.remove(k.as_slice())?;
+            }
+            for k in &old_keys_other {
                 mn_tbl.remove(k.as_slice())?;
             }
 
+            let mut scratch = Vec::with_capacity(256);
             let mut valid_count = 0u32;
             for e in mn_list.iter() {
                 if e.is_valid {
@@ -1472,16 +1563,26 @@ impl ChainStore {
                 };
                 mn_tbl.insert(
                     e.pro_reg_tx_hash.as_bytes().as_slice(),
-                    encode(&rec)?.as_slice(),
+                    encode_into(&rec, &mut scratch)?,
                 )?;
             }
 
-            let old_q_keys: Vec<(u8, Vec<u8>)> = q_tbl
-                .iter()?
-                .map(|r| r.map(|(k, _)| (k.value().0, k.value().1.to_vec())))
-                .collect::<std::result::Result<_, _>>()?;
-            for (qt, qh) in old_q_keys {
-                q_tbl.remove((qt, qh.as_slice()))?;
+            let mut old_q_keys_32: Vec<(u8, [u8; 32])> = Vec::new();
+            let mut old_q_keys_other: Vec<(u8, Vec<u8>)> = Vec::new();
+            for item in q_tbl.iter()? {
+                let (k, _) = item?;
+                let (qt, qh) = k.value();
+                if let Ok(arr) = <[u8; 32]>::try_from(qh) {
+                    old_q_keys_32.push((qt, arr));
+                } else {
+                    old_q_keys_other.push((qt, qh.to_vec()));
+                }
+            }
+            for (qt, qh) in &old_q_keys_32 {
+                q_tbl.remove((*qt, qh.as_slice()))?;
+            }
+            for (qt, qh) in &old_q_keys_other {
+                q_tbl.remove((*qt, qh.as_slice()))?;
             }
 
             for q in quorums {
@@ -1494,7 +1595,7 @@ impl ChainStore {
                 };
                 q_tbl.insert(
                     (q.llmq_type.to_u8(), q.quorum_hash.as_bytes().as_slice()),
-                    encode(&rec)?.as_slice(),
+                    encode_into(&rec, &mut scratch)?,
                 )?;
                 cached_quorums.push(rec);
             }
@@ -1507,7 +1608,7 @@ impl ChainStore {
             summary.mn_list_height = Some(height);
             summary.mn_total = mn_list.len() as u32;
             summary.mn_valid = valid_count;
-            meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
+            meta_tbl.insert(META_KEY_SUMMARY, encode_into(&summary, &mut scratch)?)?;
 
             if let Some(blk_raw) = blocks_tbl.get(height)? {
                 let blk_meta: BlockMeta = decode(blk_raw.value())?;
@@ -1516,6 +1617,7 @@ impl ChainStore {
                 let _ = meta_tbl.remove(META_KEY_MN_LIST_HASH)?;
             }
         }
+        self.sync_blobs_if_dirty()?;
         txn.commit()?;
         let new_qgen = self.quorum_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let arc_quorums: Arc<[QuorumRecord]> = cached_quorums.into();
@@ -1545,6 +1647,17 @@ impl ChainStore {
     /// Marks the indexed block at `height` as ChainLocked (`clsig` verified) only when its
     /// stored block hash matches `expected_hash`.
     pub fn mark_chainlocked(&self, height: u32, expected_hash: &BlockHash) -> Result<bool> {
+        // Fast read pre-check avoids acquiring `redb`'s global write lock and fsyncing on misses
+        // or duplicate ChainLock announcements.
+        match self.get_block_meta(height)? {
+            Some(meta) if meta.hash == *expected_hash.as_bytes() => {
+                if meta.chainlocked {
+                    return Ok(true);
+                }
+            }
+            _ => return Ok(false),
+        }
+
         let txn = self.db.begin_write()?;
         let mut changed = false;
         let updated = {
@@ -1566,8 +1679,9 @@ impl ChainStore {
                 false
             }
         };
-        txn.commit()?;
         if changed {
+            self.sync_blobs_if_dirty()?;
+            txn.commit()?;
             self.bump_write_gen();
         }
         Ok(updated)
@@ -1575,6 +1689,14 @@ impl ChainStore {
 
     /// Marks an already-indexed transaction as InstantSend-locked (`ISLOCK`).
     pub fn mark_tx_islocked(&self, txid: &Txid) -> Result<bool> {
+        // Fast read pre-check avoids acquiring `redb`'s global write lock and fsyncing on
+        // unconfirmed mempool `islock`s (the common case) or duplicate lock announcements.
+        match self.get_tx_loc(txid)? {
+            Some(loc) if loc.is_locked => return Ok(true),
+            None => return Ok(false),
+            Some(_) => {}
+        }
+
         let txn = self.db.begin_write()?;
         let mut changed = false;
         let updated = {
@@ -1594,8 +1716,9 @@ impl ChainStore {
                 false
             }
         };
-        txn.commit()?;
         if changed {
+            self.sync_blobs_if_dirty()?;
+            txn.commit()?;
             self.bump_write_gen();
         }
         Ok(updated)
@@ -1687,6 +1810,25 @@ impl ChainStore {
         tbl.get(txid.as_bytes().as_slice())?
             .map(|v| decode(v.value()))
             .transpose()
+    }
+
+    /// Looks up [`TxLoc`] records for `txids` within a single `redb` read transaction,
+    /// returning options aligned to `txids`.
+    pub fn get_tx_locs_batch(&self, txids: &[Txid]) -> Result<Vec<Option<TxLoc>>> {
+        if txids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(TX_LOC)?;
+        let mut out = Vec::with_capacity(txids.len());
+        for txid in txids {
+            out.push(
+                tbl.get(txid.as_bytes().as_slice())?
+                    .map(|v| decode(v.value()))
+                    .transpose()?,
+            );
+        }
+        Ok(out)
     }
 
     /// Checks which `txids` exist in `tx_loc` within a single `redb` read transaction,
@@ -1785,6 +1927,35 @@ impl ChainStore {
         }
     }
 
+    /// Looks up spending transactions for outputs `0..vout_count` of `txid` within a single
+    /// `redb` read transaction and `SPENT_BY` range scan.
+    pub fn get_spent_by_tx(
+        &self,
+        txid: &Txid,
+        vout_count: usize,
+    ) -> Result<Vec<Option<(Txid, u32)>>> {
+        if vout_count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![None; vout_count];
+        let max_vout = u32::try_from(vout_count - 1).unwrap_or(u32::MAX);
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(SPENT_BY)?;
+        let tx_bytes = txid.as_bytes().as_slice();
+        for item in tbl.range((tx_bytes, 0u32)..=(tx_bytes, max_vout))? {
+            let (k, v) = item?;
+            let (_, vout) = k.value();
+            if let Some(slot) = out.get_mut(vout as usize) {
+                let (bytes, vin) = v.value();
+                let arr: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| DbError::Invariant("corrupt spent_by txid length".into()))?;
+                *slot = Some((Txid::from_bytes(arr), vin));
+            }
+        }
+        Ok(out)
+    }
+
     /// Returns O(1) balance and activity totals for an [`AddrKey`].
     pub fn get_addr_summary(&self, addr_key: &AddrKey) -> Result<Option<AddrTotals>> {
         let txn = self.db.begin_read()?;
@@ -1794,14 +1965,14 @@ impl ChainStore {
             .transpose()
     }
 
-    /// Lists `(height, tx_index, net_delta_sat)` for `addr_key` in reverse chronological order
-    /// using keyset cursor pagination (`before = Some((height, tx_index))`).
+    /// Lists `(height, tx_index, net_delta_sat, txid)` for `addr_key` in reverse chronological
+    /// order using keyset cursor pagination (`before = Some((height, tx_index))`).
     pub fn list_addr_txs(
         &self,
         addr_key: &AddrKey,
         before: Option<(u32, u32)>,
         limit: usize,
-    ) -> Result<Vec<(u32, u32, i64)>> {
+    ) -> Result<Vec<(u32, u32, i64, Txid)>> {
         let txn = self.db.begin_read()?;
         let tbl = txn.open_table(ADDR_TXS)?;
         let ak = addr_key.as_bytes().as_slice();
@@ -1815,7 +1986,8 @@ impl ChainStore {
             if before == Some((h, idx)) {
                 continue;
             }
-            out.push((h, idx, v.value()));
+            let (delta, txid) = decode_addr_tx_val(v.value())?;
+            out.push((h, idx, delta, txid));
             if out.len() >= limit {
                 break;
             }
@@ -1968,12 +2140,22 @@ impl ChainStore {
         let txn = self.db.begin_write()?;
         {
             let mut spark_names_tbl = txn.open_table(SPARK_NAMES)?;
+            // Clear existing rows before replaying historical updates so already-indexed names
+            // do not have their `expires_height` doubled.
+            let old_names: Vec<String> = spark_names_tbl
+                .iter()?
+                .map(|r| r.map(|(k, _)| k.value().to_string()))
+                .collect::<std::result::Result<_, _>>()?;
+            for name in old_names {
+                spark_names_tbl.remove(name.as_str())?;
+            }
             for (height, txid_bytes, name_data) in updates {
                 apply_spark_name_update(&mut spark_names_tbl, None, name_data, txid_bytes, height)?;
             }
             let mut meta = txn.open_table(META)?;
             meta.insert(META_KEY_SPARK_NAMES_BACKFILLED, &[1u8][..])?;
         }
+        self.sync_blobs_if_dirty()?;
         txn.commit()?;
         if applied > 0 {
             self.bump_write_gen();
@@ -1987,6 +2169,7 @@ impl ChainStore {
             let mut meta = txn.open_table(META)?;
             meta.insert(META_KEY_SPARK_NAMES_BACKFILLED, &[1u8][..])?;
         }
+        self.sync_blobs_if_dirty()?;
         txn.commit()?;
         Ok(())
     }
@@ -2084,7 +2267,7 @@ impl ChainStore {
                 key_bytes.extend_from_slice(ak);
                 key_bytes.extend_from_slice(&h.to_be_bytes());
                 key_bytes.extend_from_slice(&idx.to_be_bytes());
-                rows.push((key_bytes, v.value().to_be_bytes().to_vec()));
+                rows.push((key_bytes, v.value().to_vec()));
             }
             out.insert("addr_txs", rows);
         }
@@ -2098,7 +2281,7 @@ impl ChainStore {
                 key_bytes.extend_from_slice(ak);
                 key_bytes.extend_from_slice(txid);
                 key_bytes.extend_from_slice(&vout.to_be_bytes());
-                rows.push((key_bytes, v.value().to_be_bytes().to_vec()));
+                rows.push((key_bytes, v.value().to_le_bytes().to_vec()));
             }
             out.insert("addr_utxos", rows);
         }
@@ -2372,7 +2555,7 @@ struct BatchOverlay {
     utxos: StagedTable<([u8; 32], u32), UtxoEntry>,
     spent_by: StagedTable<([u8; 32], u32), ([u8; 32], u32)>,
     addr_mutations: BTreeMap<AddrKey, AddrMutations>,
-    addr_txs: StagedTable<(AddrKey, u32, u32), i64>,
+    addr_txs: StagedTable<(AddrKey, u32, u32), (i64, [u8; 32])>,
     addr_utxos: StagedTable<(AddrKey, [u8; 32], u32), u64>,
     spark_events: StagedTable<(u32, u32), SparkEvent>,
     spark_names: StagedTable<String, SparkNameRecord>,
@@ -2412,7 +2595,7 @@ impl BatchOverlay {
         utxos_tbl: &mut Table<OutPointKey<'_>, &[u8]>,
         spent_by_tbl: &mut Table<OutPointKey<'_>, OutPointKey<'_>>,
         addr_summary_tbl: &mut Table<&[u8], &[u8]>,
-        addr_txs_tbl: &mut Table<(&[u8], u32, u32), i64>,
+        addr_txs_tbl: &mut Table<(&[u8], u32, u32), &[u8]>,
         addr_utxos_tbl: &mut Table<(&[u8], &[u8], u32), u64>,
         spark_events_tbl: &mut Table<(u32, u32), &[u8]>,
         spark_names_tbl: &mut Table<&str, &[u8]>,
@@ -2501,8 +2684,9 @@ impl BatchOverlay {
         }
         for ((ak, h, idx), state) in self.addr_txs.entries {
             match state {
-                EntryState::FreshInsert(delta) | EntryState::DirtyUpdate(delta) => {
-                    addr_txs_tbl.insert((ak.as_bytes().as_slice(), h, idx), delta)?;
+                EntryState::FreshInsert((delta, txid)) | EntryState::DirtyUpdate((delta, txid)) => {
+                    let encoded = encode_addr_tx_val(delta, &txid);
+                    addr_txs_tbl.insert((ak.as_bytes().as_slice(), h, idx), encoded.as_slice())?;
                 }
                 EntryState::DirtyDelete => {
                     addr_txs_tbl.remove((ak.as_bytes().as_slice(), h, idx))?;
@@ -2570,6 +2754,41 @@ impl BatchOverlay {
     }
 }
 
+/// Returns `true` if `rec` is active and unexpired at `height`, matching Firo Core's
+/// `CSparkNameManager::RemoveSparkNamesLosingValidity` (`nHeight >= sparkNameValidityHeight`
+/// removes expired names).
+#[inline]
+pub const fn is_spark_name_active(rec: &SparkNameRecord, height: u32) -> bool {
+    rec.active && rec.expires_height > height
+}
+
+fn next_spark_name_record(
+    key: String,
+    prev: Option<&SparkNameRecord>,
+    name_data: SparkNameTxData,
+    txid_bytes: [u8; 32],
+    height: u32,
+) -> SparkNameRecord {
+    let active = name_data.operation != SparkNameOperation::Unregister;
+    let expires_height = if active {
+        let base_height = prev
+            .filter(|p| is_spark_name_active(p, height))
+            .map_or(height, |p| p.expires_height);
+        base_height.saturating_add(name_data.validity_blocks)
+    } else {
+        height
+    };
+    SparkNameRecord {
+        name: key,
+        spark_address: name_data.spark_address,
+        txid: txid_bytes,
+        updated_height: height,
+        expires_height,
+        additional_info: name_data.additional_info,
+        active,
+    }
+}
+
 fn apply_spark_name_update_staged(
     staged: &mut StagedTable<String, SparkNameRecord>,
     spark_names_tbl: &Table<&str, &[u8]>,
@@ -2589,25 +2808,7 @@ fn apply_spark_name_update_staged(
         .cloned();
     undo_log.push((key.clone(), prev.clone()));
 
-    let active = name_data.operation != SparkNameOperation::Unregister;
-    let expires_height = if active {
-        let base_height = prev
-            .as_ref()
-            .filter(|p| p.active && p.expires_height > height)
-            .map_or(height, |p| p.expires_height);
-        base_height.saturating_add(name_data.validity_blocks)
-    } else {
-        height
-    };
-    let rec = SparkNameRecord {
-        name: key.clone(),
-        spark_address: name_data.spark_address,
-        txid: txid_bytes,
-        updated_height: height,
-        expires_height,
-        additional_info: name_data.additional_info,
-        active,
-    };
+    let rec = next_spark_name_record(key.clone(), prev.as_ref(), name_data, txid_bytes, height);
     staged.insert_any(key, rec);
     Ok(())
 }
@@ -2684,25 +2885,7 @@ fn apply_spark_name_update(
         undo.push((key.clone(), prev.clone()));
     }
 
-    let active = name_data.operation != SparkNameOperation::Unregister;
-    let expires_height = if active {
-        let base_height = prev
-            .as_ref()
-            .filter(|p| p.active && p.expires_height > height)
-            .map_or(height, |p| p.expires_height);
-        base_height.saturating_add(name_data.validity_blocks)
-    } else {
-        height
-    };
-    let rec = SparkNameRecord {
-        name: key.clone(),
-        spark_address: name_data.spark_address,
-        txid: txid_bytes,
-        updated_height: height,
-        expires_height,
-        additional_info: name_data.additional_info,
-        active,
-    };
+    let rec = next_spark_name_record(key.clone(), prev.as_ref(), name_data, txid_bytes, height);
     spark_names_tbl.insert(key.as_str(), encode(&rec)?.as_slice())?;
     Ok(())
 }

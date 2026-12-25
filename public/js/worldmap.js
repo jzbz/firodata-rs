@@ -109,67 +109,99 @@
     let tx = solo ? W / 2 - baseX(nodes[0].lon) * k : 0;
     let ty = solo ? H / 2 - baseY(nodes[0].lat) * k : 0;
 
+    // Build persistent SVG markers and attach hover/click listeners once per renderMap()
+    // so pan/zoom frames update attributes in place without DOM teardown or listener growth.
+    const markers = nodes.map((n) => {
+      const bx = baseX(n.lon);
+      const by = baseY(n.lat);
+      const color = n.is_masternode ? EMBER : (n.net_type === 'ipv6' ? VIOLET : CRIMSON);
+
+      const g = document.createElementNS(NS, 'g');
+      g.style.cursor = 'pointer';
+
+      const halo = document.createElementNS(NS, 'circle');
+      halo.setAttribute('r', solo ? '11' : '6.5');
+      halo.setAttribute('fill', color);
+      halo.setAttribute('fill-opacity', '0.24');
+      g.appendChild(halo);
+
+      const dot = document.createElementNS(NS, 'circle');
+      dot.setAttribute('r', solo ? '4.5' : '3');
+      dot.setAttribute('fill', color);
+      g.appendChild(dot);
+
+      g.addEventListener('mouseenter', () => {
+        const sx = bx * k + tx;
+        const sy = by * k + ty;
+        const loc = [n.city, n.country_name].filter(Boolean).join(', ') || 'Unknown location';
+        const role = n.is_masternode ? 'Masternode' : 'Full Node';
+        tip.innerHTML = `<div class="mono" style="font-weight:600">${esc(n.key)}</div>` +
+          `<div style="color:var(--muted)">${esc(loc)} · ${esc(role)}</div>` +
+          `<div class="mono" style="font-size:11px;margin-top:2px">${esc(n.user_agent || 'Unknown')} · ${Number(n.latency_ms).toLocaleString('en-US')}ms</div>`;
+        tip.hidden = false;
+        tip.style.left = Math.min(W - 240, Math.max(10, sx + 12)) + 'px';
+        tip.style.top = Math.min(H - 80, Math.max(10, sy - 20)) + 'px';
+      }, { signal });
+      g.addEventListener('mouseleave', () => { tip.hidden = true; }, { signal });
+      g.addEventListener('click', () => {
+        window.location.href = '/map/node/' + encodeURIComponent(n.key);
+      }, { signal });
+
+      svg.appendChild(g);
+      return { bx, by, g, halo, dot };
+    });
+
     function clamp() {
       if (k <= 1) { k = 1; tx = 0; ty = 0; return; }
       tx = Math.min(0, Math.max(W - W * k, tx));
       ty = Math.min(0, Math.max(H - H * k, ty));
     }
 
+    let rafId = 0;
+    signal.addEventListener('abort', () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    });
+
     function draw() {
+      rafId = 0;
       clamp();
       ctx.clearRect(0, 0, W, H);
       ctx.fillStyle = light ? 'rgba(100, 35, 50, 0.20)' : 'rgba(255, 224, 232, 0.16)';
       const r = Math.max(1.2, 1.55 * Math.sqrt(k));
+      ctx.beginPath();
       for (let i = 0; i < landPts.length; i++) {
         const sx = landPts[i][0] * k + tx;
         const sy = landPts[i][1] * k + ty;
         if (sx < -4 || sx > W + 4 || sy < -4 || sy > H + 4) continue;
-        ctx.beginPath();
+        ctx.moveTo(sx + r, sy);
         ctx.arc(sx, sy, r, 0, Math.PI * 2);
-        ctx.fill();
       }
+      ctx.fill();
 
-      svg.innerHTML = '';
-      for (const n of nodes) {
-        const sx = baseX(n.lon) * k + tx;
-        const sy = baseY(n.lat) * k + ty;
-        if (sx < -12 || sx > W + 12 || sy < -12 || sy > H + 12) continue;
+      for (let i = 0; i < markers.length; i++) {
+        const m = markers[i];
+        const sx = m.bx * k + tx;
+        const sy = m.by * k + ty;
+        if (sx < -12 || sx > W + 12 || sy < -12 || sy > H + 12) {
+          m.g.style.display = 'none';
+          continue;
+        }
+        m.g.style.display = '';
+        const xs = sx.toFixed(1);
+        const ys = sy.toFixed(1);
+        m.halo.setAttribute('cx', xs);
+        m.halo.setAttribute('cy', ys);
+        m.dot.setAttribute('cx', xs);
+        m.dot.setAttribute('cy', ys);
+      }
+    }
 
-        const color = n.is_masternode ? EMBER : (n.net_type === 'ipv6' ? VIOLET : CRIMSON);
-        const g = document.createElementNS(NS, 'g');
-        g.style.cursor = 'pointer';
-
-        const halo = document.createElementNS(NS, 'circle');
-        halo.setAttribute('cx', sx.toFixed(1));
-        halo.setAttribute('cy', sy.toFixed(1));
-        halo.setAttribute('r', solo ? '11' : '6.5');
-        halo.setAttribute('fill', color);
-        halo.setAttribute('fill-opacity', '0.24');
-        g.appendChild(halo);
-
-        const dot = document.createElementNS(NS, 'circle');
-        dot.setAttribute('cx', sx.toFixed(1));
-        dot.setAttribute('cy', sy.toFixed(1));
-        dot.setAttribute('r', solo ? '4.5' : '3');
-        dot.setAttribute('fill', color);
-        g.appendChild(dot);
-
-        g.addEventListener('mouseenter', () => {
-          const loc = [n.city, n.country_name].filter(Boolean).join(', ') || 'Unknown location';
-          const role = n.is_masternode ? 'Masternode' : 'Full Node';
-          tip.innerHTML = `<div class="mono" style="font-weight:600">${esc(n.key)}</div>` +
-            `<div style="color:var(--muted)">${esc(loc)} · ${esc(role)}</div>` +
-            `<div class="mono" style="font-size:11px;margin-top:2px">${esc(n.user_agent || 'Unknown')} · ${Number(n.latency_ms).toLocaleString('en-US')}ms</div>`;
-          tip.hidden = false;
-          tip.style.left = Math.min(W - 240, Math.max(10, sx + 12)) + 'px';
-          tip.style.top = Math.min(H - 80, Math.max(10, sy - 20)) + 'px';
-        }, { signal });
-        g.addEventListener('mouseleave', () => { tip.hidden = true; }, { signal });
-        g.addEventListener('click', () => {
-          window.location.href = '/map/node/' + encodeURIComponent(n.key);
-        }, { signal });
-
-        svg.appendChild(g);
+    function scheduleDraw() {
+      if (!rafId) {
+        rafId = requestAnimationFrame(draw);
       }
     }
 
@@ -182,7 +214,7 @@
       tx = cx - (cx - tx) * ratio;
       ty = cy - (cy - ty) * ratio;
       k = next;
-      draw();
+      scheduleDraw();
     };
     const mkBtn = (label, fn) => {
       const b = document.createElement('button');
@@ -192,7 +224,7 @@
     };
     controls.appendChild(mkBtn('+', () => zoomBy(1.4, W / 2, H / 2)));
     controls.appendChild(mkBtn('−', () => zoomBy(1 / 1.4, W / 2, H / 2)));
-    controls.appendChild(mkBtn('↺', () => { k = 1; tx = 0; ty = 0; draw(); }));
+    controls.appendChild(mkBtn('↺', () => { k = 1; tx = 0; ty = 0; scheduleDraw(); }));
     host.appendChild(controls);
 
     host.addEventListener('wheel', (e) => {
@@ -211,7 +243,7 @@
       if (!dragging) return;
       tx = tx0 + (e.clientX - sx0);
       ty = ty0 + (e.clientY - sy0);
-      draw();
+      scheduleDraw();
     }, { signal });
     window.addEventListener('pointerup', () => {
       dragging = false;

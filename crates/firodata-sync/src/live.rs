@@ -10,8 +10,8 @@ use firo::crypto::bls::{BlsPublicKey, BlsScheme};
 use firo::evo::{ChainLockSig, InstantSendLock, LlmqType};
 use firo::p2p::{InvType, Inventory, NetworkMessage, PeerConnection};
 use firo::primitives::encoding::serialized_size;
-use firo::{BlockHash, Network, Transaction, Txid};
-use firodata_db::ChainStore;
+use firo::{Amount, BlockHash, Network, Transaction, Txid};
+use firodata_db::{ChainStore, QuorumRecord};
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
@@ -72,6 +72,10 @@ const BLS_BUDGET_WINDOW: Duration = Duration::from_secs(10);
 const MAX_BLS_CHECKS_PER_WINDOW: u32 = 64;
 /// Maximum failed BLS verification attempts per peer per window before rotating away.
 const MAX_INVALID_BLS_PER_WINDOW: u32 = 8;
+/// Maximum unsolicited (non-`getdata`-requested) `Tx`/`DandelionTx` frames accepted per peer per window.
+const MAX_UNSOLICITED_TX_PER_WINDOW: u32 = 64;
+/// Maximum outstanding `getdata`-requested txids tracked per live peer connection.
+const MAX_REQUESTED_TX_TRACKED: usize = 8_192;
 
 struct PendingBroadcasts {
     map: HashMap<Txid, (Arc<Transaction>, usize)>,
@@ -91,6 +95,33 @@ impl Default for TxBroadcaster {
     }
 }
 
+/// Performs basic stateless consensus sanity checks on a user-submitted broadcast transaction.
+pub fn validate_broadcast_tx(tx: &Transaction) -> std::result::Result<(), &'static str> {
+    if tx.is_coinbase() {
+        return Err("coinbase transactions cannot be broadcast");
+    }
+    if tx.inputs.is_empty() {
+        return Err("transaction must have at least one input");
+    }
+    if tx.outputs.is_empty() {
+        return Err("transaction must have at least one output");
+    }
+    let max_money = Amount::MAX_MONEY.to_sat();
+    let mut total_out = 0u64;
+    for out in &tx.outputs {
+        if !out.value.in_money_range() {
+            return Err("transaction output amount is out of money range");
+        }
+        total_out = total_out
+            .checked_add(out.value.to_sat())
+            .ok_or("transaction output total overflow")?;
+        if total_out > max_money {
+            return Err("transaction output total exceeds MAX_MONEY");
+        }
+    }
+    Ok(())
+}
+
 impl TxBroadcaster {
     /// Creates a new [`TxBroadcaster`].
     pub fn new() -> Self {
@@ -105,9 +136,10 @@ impl TxBroadcaster {
         }
     }
 
-    /// Validates `tx` against [`MAX_BROADCAST_TX_BYTES`] and queues it for P2P announcement
-    /// (`inv`) to all connected live peers while enforcing count and byte budgets.
+    /// Validates `tx` against stateless sanity checks and [`MAX_BROADCAST_TX_BYTES`] and queues it
+    /// for P2P announcement (`inv`) to all connected live peers while enforcing count and byte budgets.
     pub fn try_queue_broadcast(&self, tx: Transaction) -> std::result::Result<Txid, String> {
+        validate_broadcast_tx(&tx).map_err(str::to_string)?;
         let tx_size = serialized_size(&tx);
         if tx_size > MAX_BROADCAST_TX_BYTES {
             return Err(format!(
@@ -125,6 +157,7 @@ impl TxBroadcaster {
 
     fn queue_broadcast_sized(&self, tx: Transaction, tx_size: usize) -> Txid {
         let txid = tx.txid();
+        let mut newly_inserted = false;
         if tx_size <= MAX_PENDING_BROADCAST_BYTES
             && let Ok(mut guard) = self.pending.write()
             && !guard.map.contains_key(&txid)
@@ -145,8 +178,11 @@ impl TxBroadcaster {
             guard.map.insert(txid, (Arc::new(tx), tx_size));
             guard.order.push_back(txid);
             guard.total_bytes = guard.total_bytes.saturating_add(tx_size);
+            newly_inserted = true;
         }
-        let _ = self.announce_tx.send(txid);
+        if newly_inserted {
+            let _ = self.announce_tx.send(txid);
+        }
         txid
     }
 
@@ -179,109 +215,137 @@ struct ParsedQuorumKey {
     basic_pk: Option<BlsPublicKey>,
 }
 
-struct QuorumKeyCache {
-    quorum_gen: u64,
-    keys: Vec<ParsedQuorumKey>,
+const fn clsig_llmq_type(network: Network) -> LlmqType {
+    match network {
+        Network::Mainnet => LlmqType::Llmq400_60,
+        Network::Testnet => LlmqType::Llmq10_70,
+        Network::Devnet | Network::Regtest => LlmqType::Llmq5_60,
+    }
 }
 
-impl QuorumKeyCache {
-    const fn new() -> Self {
+const fn islock_llmq_type(network: Network) -> LlmqType {
+    match network {
+        Network::Mainnet => LlmqType::Llmq50_60,
+        Network::Testnet => LlmqType::Llmq10_70,
+        Network::Devnet | Network::Regtest => LlmqType::Llmq5_60,
+    }
+}
+
+fn parse_quorum_key(q: &QuorumRecord) -> Option<ParsedQuorumKey> {
+    if q.quorum_pubkey.len() != 48 {
+        return None;
+    }
+    let pk_bytes: [u8; 48] = q.quorum_pubkey.as_slice().try_into().ok()?;
+    Some(ParsedQuorumKey {
+        llmq_type: q.llmq_type,
+        quorum_hash: BlockHash::from_bytes(q.quorum_hash),
+        legacy_pk: BlsPublicKey::from_bytes(&pk_bytes, BlsScheme::Legacy).ok(),
+        basic_pk: BlsPublicKey::from_bytes(&pk_bytes, BlsScheme::Basic).ok(),
+    })
+}
+
+fn verify_clsig_with_keys(
+    clsig: &ChainLockSig,
+    network: Network,
+    keys: &[ParsedQuorumKey],
+) -> bool {
+    let llmq_type = clsig_llmq_type(network);
+    let want_type = llmq_type.to_u8();
+    for q in keys {
+        if q.llmq_type != want_type {
+            continue;
+        }
+        if let Some(ref pk) = q.legacy_pk
+            && clsig
+                .verify(llmq_type, &q.quorum_hash, pk, BlsScheme::Legacy)
+                .unwrap_or(false)
+        {
+            return true;
+        }
+        if let Some(ref pk) = q.basic_pk
+            && clsig
+                .verify(llmq_type, &q.quorum_hash, pk, BlsScheme::Basic)
+                .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn verify_islock_with_keys(
+    islock: &InstantSendLock,
+    network: Network,
+    keys: &[ParsedQuorumKey],
+) -> bool {
+    if islock.inputs.is_empty() {
+        return false;
+    }
+    let llmq_type = islock_llmq_type(network);
+    let want_type = llmq_type.to_u8();
+    for q in keys {
+        if q.llmq_type != want_type {
+            continue;
+        }
+        if let Some(ref pk) = q.legacy_pk
+            && islock
+                .verify(llmq_type, &q.quorum_hash, pk, BlsScheme::Legacy)
+                .unwrap_or(false)
+        {
+            return true;
+        }
+        if let Some(ref pk) = q.basic_pk
+            && islock
+                .verify(llmq_type, &q.quorum_hash, pk, BlsScheme::Basic)
+                .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct SharedQuorumKeyCache {
+    inner: RwLock<(Option<u64>, Arc<[ParsedQuorumKey]>)>,
+}
+
+impl SharedQuorumKeyCache {
+    fn new() -> Self {
         Self {
-            quorum_gen: 0,
-            keys: Vec::new(),
+            inner: RwLock::new((None, Arc::from([]))),
         }
     }
 
-    fn refresh(&mut self, store: &ChainStore) {
+    fn keys(&self, store: &ChainStore) -> Arc<[ParsedQuorumKey]> {
         let cur_gen = store.quorum_generation();
-        if self.quorum_gen == cur_gen && !self.keys.is_empty() {
-            return;
+        if let Ok(guard) = self.inner.read()
+            && guard.0 == Some(cur_gen)
+        {
+            return Arc::clone(&guard.1);
         }
         let Ok(quorums) = store.cached_quorums() else {
-            return;
+            return Arc::from([]);
         };
-        self.keys.clear();
-        self.keys.reserve(quorums.len());
-        for q in quorums.iter() {
-            if q.quorum_pubkey.len() != 48 {
-                continue;
-            }
-            let Ok(pk_bytes): std::result::Result<[u8; 48], _> =
-                q.quorum_pubkey.as_slice().try_into()
-            else {
-                continue;
-            };
-            self.keys.push(ParsedQuorumKey {
-                llmq_type: q.llmq_type,
-                quorum_hash: BlockHash::from_bytes(q.quorum_hash),
-                legacy_pk: BlsPublicKey::from_bytes(&pk_bytes, BlsScheme::Legacy).ok(),
-                basic_pk: BlsPublicKey::from_bytes(&pk_bytes, BlsScheme::Basic).ok(),
-            });
+        let parsed: Arc<[ParsedQuorumKey]> = quorums.iter().filter_map(parse_quorum_key).collect();
+        if let Ok(mut guard) = self.inner.write()
+            && store.quorum_generation() == cur_gen
+        {
+            *guard = (Some(cur_gen), Arc::clone(&parsed));
         }
-        self.quorum_gen = cur_gen;
+        parsed
     }
 
-    fn verify_clsig(&mut self, clsig: &ChainLockSig, store: &ChainStore) -> bool {
-        self.refresh(store);
-        let llmq_type = match store.network() {
-            Network::Mainnet => LlmqType::Llmq400_60,
-            Network::Testnet => LlmqType::Llmq10_70,
-            Network::Devnet | Network::Regtest => LlmqType::Llmq5_60,
-        };
-        let want_type = llmq_type.to_u8();
-        for q in &self.keys {
-            if q.llmq_type != want_type {
-                continue;
-            }
-            if let Some(ref pk) = q.legacy_pk
-                && clsig
-                    .verify(llmq_type, &q.quorum_hash, pk, BlsScheme::Legacy)
-                    .unwrap_or(false)
-            {
-                return true;
-            }
-            if let Some(ref pk) = q.basic_pk
-                && clsig
-                    .verify(llmq_type, &q.quorum_hash, pk, BlsScheme::Basic)
-                    .unwrap_or(false)
-            {
-                return true;
-            }
-        }
-        false
+    fn verify_clsig(&self, clsig: &ChainLockSig, store: &ChainStore) -> bool {
+        let keys = self.keys(store);
+        verify_clsig_with_keys(clsig, store.network(), &keys)
     }
 
-    fn verify_islock(&mut self, islock: &InstantSendLock, store: &ChainStore) -> bool {
+    fn verify_islock(&self, islock: &InstantSendLock, store: &ChainStore) -> bool {
         if islock.inputs.is_empty() {
             return false;
         }
-        self.refresh(store);
-        let llmq_type = match store.network() {
-            Network::Mainnet => LlmqType::Llmq50_60,
-            Network::Testnet => LlmqType::Llmq10_70,
-            Network::Devnet | Network::Regtest => LlmqType::Llmq5_60,
-        };
-        let want_type = llmq_type.to_u8();
-        for q in &self.keys {
-            if q.llmq_type != want_type {
-                continue;
-            }
-            if let Some(ref pk) = q.legacy_pk
-                && islock
-                    .verify(llmq_type, &q.quorum_hash, pk, BlsScheme::Legacy)
-                    .unwrap_or(false)
-            {
-                return true;
-            }
-            if let Some(ref pk) = q.basic_pk
-                && islock
-                    .verify(llmq_type, &q.quorum_hash, pk, BlsScheme::Basic)
-                    .unwrap_or(false)
-            {
-                return true;
-            }
-        }
-        false
+        let keys = self.keys(store);
+        verify_islock_with_keys(islock, store.network(), &keys)
     }
 }
 
@@ -290,32 +354,8 @@ pub fn verify_clsig_against_store(clsig: &ChainLockSig, store: &ChainStore) -> b
     let Ok(quorums) = store.cached_quorums() else {
         return false;
     };
-    let llmq_type = match store.network() {
-        Network::Mainnet => LlmqType::Llmq400_60,
-        Network::Testnet => LlmqType::Llmq10_70,
-        Network::Devnet | Network::Regtest => LlmqType::Llmq5_60,
-    };
-    for q in quorums.iter() {
-        if q.llmq_type != llmq_type.to_u8() || q.quorum_pubkey.len() != 48 {
-            continue;
-        }
-        let Ok(pk_bytes): std::result::Result<[u8; 48], _> = q.quorum_pubkey.as_slice().try_into()
-        else {
-            continue;
-        };
-        let q_hash = BlockHash::from_bytes(q.quorum_hash);
-        // Try both Legacy and Basic schemes (Firo uses Legacy on older activations, Basic after HF).
-        for scheme in [BlsScheme::Legacy, BlsScheme::Basic] {
-            if let Ok(pk) = BlsPublicKey::from_bytes(&pk_bytes, scheme)
-                && clsig
-                    .verify(llmq_type, &q_hash, &pk, scheme)
-                    .unwrap_or(false)
-            {
-                return true;
-            }
-        }
-    }
-    false
+    let parsed: Vec<ParsedQuorumKey> = quorums.iter().filter_map(parse_quorum_key).collect();
+    verify_clsig_with_keys(clsig, store.network(), &parsed)
 }
 
 /// Verifies an [`InstantSendLock`] against the synced InstantSend LLMQ quorums stored in `store`.
@@ -326,31 +366,8 @@ pub fn verify_islock_against_store(islock: &InstantSendLock, store: &ChainStore)
     let Ok(quorums) = store.cached_quorums() else {
         return false;
     };
-    let llmq_type = match store.network() {
-        Network::Mainnet => LlmqType::Llmq50_60,
-        Network::Testnet => LlmqType::Llmq10_70,
-        Network::Devnet | Network::Regtest => LlmqType::Llmq5_60,
-    };
-    for q in quorums.iter() {
-        if q.llmq_type != llmq_type.to_u8() || q.quorum_pubkey.len() != 48 {
-            continue;
-        }
-        let Ok(pk_bytes): std::result::Result<[u8; 48], _> = q.quorum_pubkey.as_slice().try_into()
-        else {
-            continue;
-        };
-        let q_hash = BlockHash::from_bytes(q.quorum_hash);
-        for scheme in [BlsScheme::Legacy, BlsScheme::Basic] {
-            if let Ok(pk) = BlsPublicKey::from_bytes(&pk_bytes, scheme)
-                && islock
-                    .verify(llmq_type, &q_hash, &pk, scheme)
-                    .unwrap_or(false)
-            {
-                return true;
-            }
-        }
-    }
-    false
+    let parsed: Vec<ParsedQuorumKey> = quorums.iter().filter_map(parse_quorum_key).collect();
+    verify_islock_with_keys(islock, store.network(), &parsed)
 }
 
 /// Configuration for the resilient rotating live P2P listener pool.
@@ -538,6 +555,7 @@ pub(crate) async fn run_live_peer_pool_with_ping_interval(
         return;
     }
     let active_peers = Arc::new(StdMutex::new(HashSet::new()));
+    let quorum_cache = Arc::new(SharedQuorumKeyCache::new());
     let worker_count = cfg.peer_count.max(1);
     let mut handles = Vec::with_capacity(worker_count);
 
@@ -554,6 +572,7 @@ pub(crate) async fn run_live_peer_pool_with_ping_interval(
             ping_period,
             worker_id == 0,
             Arc::clone(&active_peers),
+            Arc::clone(&quorum_cache),
             Arc::clone(&store),
             Arc::clone(&mempool),
             Arc::clone(&broadcaster),
@@ -587,6 +606,7 @@ pub async fn run_live_peer(
         max_bloom_probes: 1,
     };
     let active_peers = Arc::new(StdMutex::new(HashSet::new()));
+    let quorum_cache = Arc::new(SharedQuorumKeyCache::new());
     run_live_peer_worker(
         0,
         vec![addr],
@@ -594,6 +614,7 @@ pub async fn run_live_peer(
         DEFAULT_LIVE_PING_INTERVAL,
         false,
         active_peers,
+        quorum_cache,
         store,
         mempool,
         broadcaster,
@@ -612,6 +633,7 @@ async fn run_live_peer_worker(
     ping_period: Duration,
     prefer_bloom: bool,
     active_peers: Arc<StdMutex<HashSet<SocketAddr>>>,
+    quorum_cache: Arc<SharedQuorumKeyCache>,
     store: Arc<ChainStore>,
     mempool: Arc<Mempool>,
     broadcaster: Arc<TxBroadcaster>,
@@ -709,7 +731,9 @@ async fn run_live_peer_worker(
         let mut bls_window_start = Instant::now();
         let mut bls_checks_in_window = 0u32;
         let mut invalid_bls_in_window = 0u32;
-        let mut quorum_cache = QuorumKeyCache::new();
+        let mut tx_window_start = Instant::now();
+        let mut unsolicited_tx_in_window = 0u32;
+        let mut requested_txs: HashSet<Txid> = HashSet::new();
 
         while session_ok && !*shutdown.borrow() {
             // Drain any pending user tx broadcast announcements first.
@@ -786,10 +810,13 @@ async fn run_live_peer_worker(
                                     let unknown_ids: Vec<Txid> =
                                         unknown_items.iter().map(|(_, id)| *id).collect();
                                     if let Ok(exists) = store.has_txs(&unknown_ids) {
-                                        for ((item, _), already_confirmed) in
+                                        for ((item, txid), already_confirmed) in
                                             unknown_items.into_iter().zip(exists)
                                         {
                                             if !already_confirmed {
+                                                if requested_txs.len() < MAX_REQUESTED_TX_TRACKED {
+                                                    requested_txs.insert(txid);
+                                                }
                                                 to_fetch.push(item);
                                             }
                                         }
@@ -816,6 +843,20 @@ async fn run_live_peer_worker(
                             }
                         }
                         NetworkMessage::Tx(tx) | NetworkMessage::DandelionTx(tx) => {
+                            let txid = tx.txid();
+                            if !requested_txs.remove(&txid) {
+                                if tx_window_start.elapsed() >= BLS_BUDGET_WINDOW {
+                                    tx_window_start = Instant::now();
+                                    unsolicited_tx_in_window = 0;
+                                }
+                                if unsolicited_tx_in_window >= MAX_UNSOLICITED_TX_PER_WINDOW {
+                                    debug!(
+                                        "live peer {addr} exceeded unsolicited tx budget; ignoring {txid}"
+                                    );
+                                    continue;
+                                }
+                                unsolicited_tx_in_window += 1;
+                            }
                             let mempool_bg = Arc::clone(&mempool);
                             let store_bg = Arc::clone(&store);
                             if let Ok(Some(summary)) = tokio::task::spawn_blocking(move || {
@@ -840,16 +881,25 @@ async fn run_live_peer_worker(
                             }
                             bls_checks_in_window += 1;
                             if let Ok(height) = u32::try_from(clsig.height) {
-                                let verified = quorum_cache.verify_clsig(&clsig, &store);
+                                let block_hash = clsig.block_hash;
+                                let qc_bg = Arc::clone(&quorum_cache);
+                                let store_bg = Arc::clone(&store);
+                                let verified = tokio::task::spawn_blocking(move || {
+                                    let ok = qc_bg.verify_clsig(&clsig, &store_bg);
+                                    if ok {
+                                        let _ = store_bg.mark_chainlocked(height, &block_hash);
+                                    }
+                                    ok
+                                })
+                                .await
+                                .unwrap_or(false);
                                 debug!(
-                                    "received clsig height={height} hash={} verified={verified}",
-                                    clsig.block_hash
+                                    "received clsig height={height} hash={block_hash} verified={verified}",
                                 );
                                 if verified {
-                                    let _ = store.mark_chainlocked(height, &clsig.block_hash);
                                     let _ = events_tx.send(LiveEvent::ChainLock {
                                         height,
-                                        hash: clsig.block_hash.to_string(),
+                                        hash: block_hash.to_string(),
                                         verified: true,
                                     });
                                 } else {
@@ -877,11 +927,24 @@ async fn run_live_peer_worker(
                             }
                             bls_checks_in_window += 1;
                             let txid = islock.txid;
-                            let verified = quorum_cache.verify_islock(&islock, &store);
+                            let qc_bg = Arc::clone(&quorum_cache);
+                            let store_bg = Arc::clone(&store);
+                            let mempool_bg = Arc::clone(&mempool);
+                            let verified = tokio::task::spawn_blocking(move || {
+                                let ok = qc_bg.verify_islock(&islock, &store_bg);
+                                if ok {
+                                    let confirmed =
+                                        store_bg.mark_tx_islocked(&txid).unwrap_or(false);
+                                    if !confirmed {
+                                        let _ = mempool_bg.mark_islock(txid);
+                                    }
+                                }
+                                ok
+                            })
+                            .await
+                            .unwrap_or(false);
                             debug!("received islock txid={txid} verified={verified}");
                             if verified {
-                                let _ = mempool.mark_islock(txid);
-                                let _ = store.mark_tx_islocked(&txid);
                                 let _ = events_tx.send(LiveEvent::InstantSendLock {
                                     txid: txid.to_string(),
                                 });
@@ -1593,7 +1656,7 @@ mod tests {
                     OutPoint::new(Txid::from_bytes([1u8; 32]), i),
                     ScriptBuf::from_bytes(vec![0x55; 900 * 1024]),
                 )],
-                outputs: Vec::new(),
+                outputs: vec![TxOut::new(Amount::from_sat(1_000), ScriptBuf::new())],
                 lock_time: i,
                 extra_payload: Vec::new(),
             };
@@ -1606,6 +1669,53 @@ mod tests {
             "oldest tx should be evicted"
         );
         assert!(guard.map.contains_key(txids.last().unwrap()));
+        drop(guard);
+
+        // Stateless validation rejects coinbase, empty-input, empty-output, and out-of-range outputs.
+        let cb = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![1, 1]))],
+            outputs: vec![TxOut::new(Amount::from_sat(1_000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        assert!(broadcaster.try_queue_broadcast(cb).is_err());
+
+        let bad_val = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(
+                OutPoint::new(Txid::from_bytes([3u8; 32]), 0),
+                ScriptBuf::new(),
+            )],
+            outputs: vec![TxOut::new(Amount::from_sat(u64::MAX), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        assert!(broadcaster.try_queue_broadcast(bad_val).is_err());
+
+        // Duplicate queueing of the same valid tx emits only one announcement.
+        let mut rx = broadcaster.announce_tx.subscribe();
+        let valid_tx = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(
+                OutPoint::new(Txid::from_bytes([4u8; 32]), 0),
+                ScriptBuf::new(),
+            )],
+            outputs: vec![TxOut::new(Amount::from_sat(5_000), ScriptBuf::new())],
+            lock_time: 42,
+            extra_payload: Vec::new(),
+        };
+        let id1 = broadcaster.try_queue_broadcast(valid_tx.clone()).unwrap();
+        let id2 = broadcaster.try_queue_broadcast(valid_tx).unwrap();
+        assert_eq!(id1, id2);
+        assert_eq!(rx.try_recv().unwrap(), id1);
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate broadcast of already-queued tx must not emit duplicate Inv announcements"
+        );
     }
 
     #[tokio::test]

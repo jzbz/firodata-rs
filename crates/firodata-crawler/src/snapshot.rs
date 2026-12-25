@@ -151,10 +151,11 @@ pub fn build_snapshot<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
         if !asn.is_empty() {
             *asn_counts.entry(asn.clone()).or_insert(0) += 1;
         }
-        let ua_label = if n.user_agent.is_empty() {
+        let clean_ua = firodata_db::sanitize_peer_str(&n.user_agent, 128);
+        let ua_label = if clean_ua.is_empty() {
             "Unknown".to_string()
         } else {
-            n.user_agent.clone()
+            clean_ua.clone()
         };
         *ua_counts.entry(ua_label).or_insert(0) += 1;
 
@@ -163,7 +164,7 @@ pub fn build_snapshot<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
             host: n.host.clone(),
             port: n.port,
             net_type: n.net_type.clone(),
-            user_agent: n.user_agent.clone(),
+            user_agent: clean_ua,
             protocol_version: n.protocol_version,
             services: n.services,
             start_height: n.start_height,

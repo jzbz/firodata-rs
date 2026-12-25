@@ -14,9 +14,7 @@ use firo::evo::{
 };
 use firo::primitives::encoding::{deserialize, serialized_size};
 use firo::spark::SparkNameTxData;
-use firo::{
-    Block, BlockHash, Transaction, TransparentAddress, TransparentAddressKind, TxType, Txid,
-};
+use firo::{BlockHash, Transaction, TransparentAddress, TransparentAddressKind, TxType, Txid};
 use firodata_crawler::{NetworkNode, NetworkSummary, RankedCount};
 use firodata_db::{AddrKey, BlockMeta, ScriptKind};
 use serde::Deserialize;
@@ -24,7 +22,7 @@ use tokio::sync::Semaphore;
 
 use crate::state::{
     AppState, Chrome, WebCaches, build_svg_series, contains_ascii_ci, difficulty_from_bits,
-    fmt_firo, fmt_firo_short, fmt_firo_signed, fmt_float, fmt_int, fmt_utc,
+    fmt_firo, fmt_firo_short, fmt_firo_signed, fmt_firo_signed_plain, fmt_float, fmt_int, fmt_utc,
     json_for_html_script_single_pass, script_kind_label, short_hash, tx_type_label,
 };
 
@@ -397,10 +395,19 @@ fn block_detail_blocking(state: &AppState, id: &str) -> Response {
         .and_then(|s| s.indexed_height)
         .unwrap_or(meta.height);
 
+    let txids: Vec<Txid> = block.transactions.iter().map(Transaction::txid).collect();
+    let locs = state
+        .store
+        .get_tx_locs_batch(&txids)
+        .unwrap_or_else(|_| vec![None; txids.len()]);
     let mut txs = Vec::with_capacity(block.transactions.len());
-    for (idx, tx) in block.transactions.iter().enumerate() {
-        let txid = tx.txid();
-        let loc = state.store.get_tx_loc(&txid).ok().flatten();
+    for (idx, ((tx, txid), loc)) in block
+        .transactions
+        .iter()
+        .zip(txids.iter())
+        .zip(locs)
+        .enumerate()
+    {
         let txid_s = txid.to_string();
         let out_sat: u64 = tx
             .outputs
@@ -464,6 +471,10 @@ struct MempoolTemplate {
 }
 
 pub async fn mempool_page(State(state): State<AppState>) -> Response {
+    run_blocking(move || mempool_page_blocking(&state)).await
+}
+
+fn mempool_page_blocking(state: &AppState) -> Response {
     let mp = state.mempool.snapshot();
     let txs: Vec<MempoolRow> = mp
         .txs
@@ -601,6 +612,11 @@ fn tx_detail_blocking(state: &AppState, txid_str: &str) -> Response {
         })
         .collect();
 
+    let spent_by_list = state
+        .store
+        .get_spent_by_tx(&txid, tx.outputs.len())
+        .unwrap_or_else(|_| vec![None; tx.outputs.len()]);
+
     let outputs: Vec<TxOutView> = tx
         .outputs
         .iter()
@@ -619,11 +635,9 @@ fn tx_detail_blocking(state: &AppState, txid_str: &str) -> Response {
                     | ScriptKind::SigmaMint
                     | ScriptKind::LelantusMint
             );
-            let spent_by = state
-                .store
-                .get_spent_by(&txid, i as u32)
-                .ok()
-                .flatten()
+            let spent_by = spent_by_list
+                .get(i)
+                .and_then(|s| s.as_ref())
                 .map(|(sp, _)| sp.to_string());
             TxOutView {
                 index: i,
@@ -661,8 +675,9 @@ fn tx_detail_blocking(state: &AppState, txid_str: &str) -> Response {
     render_html(&tmpl)
 }
 
-/// Decodes Firo v3 special transaction payloads into human-readable JSON for `/tx/:txid` & `/api/v1/tools/decode`.
-pub fn decode_extra_payload_pretty(tx: &Transaction) -> Option<String> {
+/// Decodes Firo v3 special transaction payloads into a structured JSON value for
+/// `/api/v1/tx/:txid`, `/api/v1/tools/decode`, and [`decode_extra_payload_pretty`].
+pub fn decode_extra_payload_value(tx: &Transaction) -> Option<serde_json::Value> {
     if tx.extra_payload.is_empty() {
         return None;
     }
@@ -765,6 +780,12 @@ pub fn decode_extra_payload_pretty(tx: &Transaction) -> Option<String> {
         })?,
         _ => return None,
     };
+    Some(val)
+}
+
+/// Decodes Firo v3 special transaction payloads into human-readable pretty JSON for `/tx/:txid`.
+pub fn decode_extra_payload_pretty(tx: &Transaction) -> Option<String> {
+    let val = decode_extra_payload_value(tx)?;
     serde_json::to_string_pretty(&val).ok()
 }
 
@@ -834,29 +855,18 @@ fn address_page_blocking(state: &AppState, addr_str: &str, q: &AddrQuery) -> Res
         .unwrap_or_default();
 
     let next_cursor = if raw_rows.len() == 50 {
-        raw_rows.last().map(|(h, i, _)| format!("{h}:{i}"))
+        raw_rows.last().map(|(h, i, _, _)| format!("{h}:{i}"))
     } else {
         None
     };
 
     let mut txs = Vec::with_capacity(raw_rows.len());
-    let mut cached_block: Option<(u32, Option<firo::Block>)> = None;
-    for (height, tx_idx, delta) in raw_rows {
-        let block_opt = match &cached_block {
-            Some((h, b)) if *h == height => b.as_ref(),
-            _ => {
-                let loaded = state.store.read_block(height).ok().flatten();
-                cached_block = Some((height, loaded));
-                cached_block.as_ref().and_then(|(_, b)| b.as_ref())
-            }
-        };
-        let txid = block_opt
-            .and_then(|b| b.transactions.get(tx_idx as usize).map(Transaction::txid))
-            .map_or_else(|| format!("block-{height}-tx-{tx_idx}"), |t| t.to_string());
+    for (height, _tx_idx, delta, txid) in raw_rows {
+        let txid_str = txid.to_string();
         txs.push(AddrTxRow {
             height,
-            txid_short: short_hash(&txid),
-            txid,
+            txid_short: short_hash(&txid_str),
+            txid: txid_str,
             delta_firo: fmt_firo_signed(delta),
             is_positive: delta >= 0,
         });
@@ -908,7 +918,7 @@ pub async fn address_csv(
     let Ok(addr) = TransparentAddress::parse_for_network(addr_str, state.network) else {
         return (StatusCode::BAD_REQUEST, "invalid Firo address").into_response();
     };
-    let Ok(_permit) = Arc::clone(&dl_limiter.permits).try_acquire_owned() else {
+    let Ok(permit) = Arc::clone(&dl_limiter.permits).try_acquire_owned() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "too many concurrent CSV exports",
@@ -919,29 +929,19 @@ pub async fn address_csv(
     let addr_key = AddrKey::from_address(&addr);
     let store = Arc::clone(&state.store);
     let Ok(csv) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let rows = store
             .list_addr_txs(&addr_key, None, 10_000)
             .unwrap_or_default();
 
         let mut csv = String::with_capacity(42 + rows.len().saturating_mul(96));
         csv.push_str("height,tx_index,txid,delta_sat,delta_firo\n");
-        let mut cached_block: Option<(u32, Option<Block>)> = None;
-        for (h, idx, delta) in rows {
-            if cached_block.as_ref().is_none_or(|(ch, _)| *ch != h) {
-                cached_block = Some((h, store.read_block(h).ok().flatten()));
-            }
-            let txid = cached_block
-                .as_ref()
-                .and_then(|(_, blk)| blk.as_ref())
-                .and_then(|b| b.transactions.get(idx as usize).map(Transaction::txid));
-            match txid {
-                Some(t) => {
-                    let _ = writeln!(csv, "{h},{idx},{t},{delta},{}", fmt_firo_signed(delta));
-                }
-                None => {
-                    let _ = writeln!(csv, "{h},{idx},,{delta},{}", fmt_firo_signed(delta));
-                }
-            }
+        for (h, idx, delta, txid) in rows {
+            let _ = writeln!(
+                csv,
+                "{h},{idx},{txid},{delta},{}",
+                fmt_firo_signed_plain(delta)
+            );
         }
         csv
     })
@@ -1132,10 +1132,13 @@ fn spark_names_page_blocking(state: &AppState, caches: &WebCaches, q: NamesQuery
     let mut active_count = 0usize;
     let mut bucket_counts = [0usize; 27];
 
-    let mut matched: Vec<(&crate::state::SparkNameCachedRow, bool, &'static str)> = Vec::new();
+    let mut active_matched: Vec<(&crate::state::SparkNameCachedRow, bool, &'static str)> =
+        Vec::new();
+    let mut inactive_matched: Vec<(&crate::state::SparkNameCachedRow, bool, &'static str)> =
+        Vec::new();
     for entry in all.iter() {
         let n = &entry.record;
-        let is_active = n.active && n.expires_height >= tip_height;
+        let is_active = firodata_db::is_spark_name_active(n, tip_height);
         if is_active {
             active_count += 1;
         }
@@ -1166,13 +1169,15 @@ fn spark_names_page_blocking(state: &AppState, caches: &WebCaches, q: NamesQuery
         if selected_bucket.is_some_and(|want| entry.bucket != want) {
             continue;
         }
-        matched.push((entry, is_active, status_label));
+        if is_active {
+            active_matched.push((entry, true, status_label));
+        } else {
+            inactive_matched.push((entry, false, status_label));
+        }
     }
 
-    matched.sort_unstable_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| a.0.record.name.cmp(&b.0.record.name))
-    });
+    active_matched.extend(inactive_matched);
+    let matched = active_matched;
 
     let letter_tabs = build_letter_tabs(
         &filter_q_enc,
@@ -1255,9 +1260,9 @@ fn masternodes_page_blocking(state: &AppState) -> Response {
     let summary = state.store.chain_summary().unwrap_or_default();
     let quorums = state
         .store
-        .list_quorums()
-        .unwrap_or_default()
-        .into_iter()
+        .cached_quorums()
+        .unwrap_or_else(|_| Arc::from([]))
+        .iter()
         .map(|q| {
             let qh = BlockHash::from_bytes(q.quorum_hash).to_string();
             let pk = hex::encode(&q.quorum_pubkey);
@@ -1357,13 +1362,24 @@ pub async fn map_page(
     Extension(caches): Extension<WebCaches>,
 ) -> Response {
     let snap = state.crawler_snap.load_full();
-    let nodes_json = caches.map_nodes_html_json(&snap);
-    render_html(&MapTemplate {
-        chrome: state.chrome("Network Map", "map"),
-        updated_utc: fmt_utc(snap.summary.updated_at),
-        summary: MapSummaryView::from_summary(&snap.summary),
-        nodes_json,
+    if let Some((nodes_json, _, _)) = caches.try_map_payloads_cached(&snap) {
+        return render_html(&MapTemplate {
+            chrome: state.chrome("Network Map", "map"),
+            updated_utc: fmt_utc(snap.summary.updated_at),
+            summary: MapSummaryView::from_summary(&snap.summary),
+            nodes_json,
+        });
+    }
+    run_blocking(move || {
+        let nodes_json = caches.map_nodes_html_json(&snap);
+        render_html(&MapTemplate {
+            chrome: state.chrome("Network Map", "map"),
+            updated_utc: fmt_utc(snap.summary.updated_at),
+            summary: MapSummaryView::from_summary(&snap.summary),
+            nodes_json,
+        })
     })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1593,33 +1609,16 @@ struct ApiDocsTemplate {
     example_address: String,
 }
 
-pub async fn api_docs_page(State(state): State<AppState>) -> Response {
-    run_blocking(move || api_docs_page_blocking(&state)).await
+pub async fn api_docs_page(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
+    run_blocking(move || api_docs_page_blocking(&state, &caches)).await
 }
 
-fn api_docs_page_blocking(state: &AppState) -> Response {
-    let tip_height = state
-        .store
-        .chain_summary()
-        .ok()
-        .and_then(|s| s.indexed_height);
-    let example_height = tip_height.map_or_else(|| "best".to_string(), |h| h.to_string());
-    let mut example_txid = String::new();
-    let mut example_address = String::new();
-    if let Some(h) = tip_height
-        && let Ok(Some(block)) = state.store.read_block(h)
-        && let Some(tx) = block.transactions.first()
-    {
-        example_txid = tx.txid().to_string();
-        for out in &tx.outputs {
-            if let Some(addr) = AddrKey::from_script(&out.script_pubkey, state.network)
-                .and_then(|k| k.to_address(state.network))
-            {
-                example_address = addr.to_string();
-                break;
-            }
-        }
-    }
+fn api_docs_page_blocking(state: &AppState, caches: &WebCaches) -> Response {
+    let (example_height, example_txid, example_address) =
+        caches.api_docs_examples(&state.store, state.network);
 
     render_html(&ApiDocsTemplate {
         chrome: state.chrome("API", "api"),

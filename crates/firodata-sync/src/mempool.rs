@@ -2,7 +2,7 @@
 //! lock tracking, and lock-free snapshots for the explorer web/API layer.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,6 +16,8 @@ use serde::Serialize;
 
 /// Maximum unconfirmed transactions retained in memory to prevent memory exhaustion.
 const MAX_MEMPOOL_TXS: usize = 5_000;
+/// Maximum aggregate consensus-serialized bytes retained across all mempool transactions (64 MiB).
+const MAX_MEMPOOL_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum inputs accepted on an untrusted P2P mempool transaction before rejecting it.
 const MAX_MEMPOOL_TX_INPUTS: usize = 4_096;
 /// Maximum consensus-serialized byte size of a single mempool transaction (2 MiB).
@@ -95,8 +97,11 @@ struct MempoolInner {
     /// Ordered `(Reverse(first_seen), rev_txid_bytes, txid)` index yielding exact
     /// `(first_seen DESC, txid ASC)` snapshot order and O(log N) oldest eviction via `pop_last`.
     order: BTreeSet<(Reverse<u64>, [u8; 32], Txid)>,
-    /// Recently observed `ISLOCK` txids (kept briefly even if `islock` arrives before `tx`).
-    early_islocks: HashSet<Txid>,
+    /// Recently observed `ISLOCK` txids (`txid -> first_seen_unix`) kept briefly when `islock`
+    /// arrives before `tx`, paired with an ordered `(first_seen, txid)` index for O(log N)
+    /// FIFO cap eviction and TTL expiration.
+    early_islocks: HashMap<Txid, u64>,
+    early_islock_order: BTreeSet<(u64, Txid)>,
     /// Running aggregate serialized byte size across all entries in `entries`.
     total_bytes: usize,
     generation: u64,
@@ -122,7 +127,8 @@ impl Mempool {
             inner: RwLock::new(MempoolInner {
                 entries: HashMap::new(),
                 order: BTreeSet::new(),
-                early_islocks: HashSet::new(),
+                early_islocks: HashMap::new(),
+                early_islock_order: BTreeSet::new(),
                 total_bytes: 0,
                 generation: 0,
             }),
@@ -235,7 +241,11 @@ impl Mempool {
     /// Returns `Some(MempoolSummary)` if newly added, or `None` if already present,
     /// confirmed, oversized, or carrying out-of-range consensus amounts.
     pub fn insert_tx(&self, tx: Transaction, store: &ChainStore) -> Option<MempoolSummary> {
-        if tx.inputs.len() > MAX_MEMPOOL_TX_INPUTS {
+        if tx.inputs.is_empty()
+            || tx.outputs.is_empty()
+            || tx.is_coinbase()
+            || tx.inputs.len() > MAX_MEMPOOL_TX_INPUTS
+        {
             return None;
         }
         let max_money = Amount::MAX_MONEY.to_sat();
@@ -352,7 +362,12 @@ impl Mempool {
         let fee_sat =
             decoded_spark_fee.unwrap_or_else(|| total_in_sat.saturating_sub(total_out_sat));
 
-        let is_locked = guard.early_islocks.remove(&txid);
+        let is_locked = if let Some(ts) = guard.early_islocks.remove(&txid) {
+            guard.early_islock_order.remove(&(ts, txid));
+            true
+        } else {
+            false
+        };
         let first_seen = unix_now();
         let summary = MempoolSummary {
             txid: txid.to_string(),
@@ -367,12 +382,17 @@ impl Mempool {
             first_seen,
         };
 
-        // Enforce hard memory cap in O(log N) by evicting the oldest entry if full.
-        if guard.entries.len() >= MAX_MEMPOOL_TXS
-            && let Some((_, _, oldest_key)) = guard.order.pop_last()
-            && let Some(evicted) = guard.entries.remove(&oldest_key)
+        // Enforce both entry-count and aggregate byte ceilings in O(log N) by evicting oldest
+        // entries first.
+        while guard.entries.len() >= MAX_MEMPOOL_TXS
+            || guard.total_bytes.saturating_add(size) > MAX_MEMPOOL_TOTAL_BYTES
         {
-            guard.total_bytes = guard.total_bytes.saturating_sub(evicted.summary.size);
+            let Some((_, _, oldest_key)) = guard.order.pop_last() else {
+                break;
+            };
+            if let Some(evicted) = guard.entries.remove(&oldest_key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(evicted.summary.size);
+            }
         }
 
         guard
@@ -402,8 +422,17 @@ impl Mempool {
             }
             true
         } else {
-            if guard.early_islocks.len() < MAX_MEMPOOL_TXS {
-                guard.early_islocks.insert(txid);
+            if !guard.early_islocks.contains_key(&txid) {
+                while guard.early_islocks.len() >= MAX_MEMPOOL_TXS {
+                    let Some((_, oldest_id)) = guard.early_islock_order.pop_first() else {
+                        guard.early_islocks.clear();
+                        break;
+                    };
+                    guard.early_islocks.remove(&oldest_id);
+                }
+                let now = unix_now();
+                guard.early_islocks.insert(txid, now);
+                guard.early_islock_order.insert((now, txid));
             }
             false
         }
@@ -428,7 +457,9 @@ impl Mempool {
                 ));
                 removed += 1;
             }
-            guard.early_islocks.remove(&txid);
+            if let Some(ts) = guard.early_islocks.remove(&txid) {
+                guard.early_islock_order.remove(&(ts, txid));
+            }
         }
         if removed > 0 {
             self.bump_generation(&mut guard);
@@ -436,7 +467,7 @@ impl Mempool {
         removed
     }
 
-    /// Evicts entries older than `max_age_secs`.
+    /// Evicts entries (and stale `early_islocks`) older than `max_age_secs`.
     pub fn evict_expired(&self, max_age_secs: u64) -> usize {
         let cutoff = unix_now().saturating_sub(max_age_secs);
         let Ok(mut guard) = self.inner.write() else {
@@ -452,6 +483,13 @@ impl Mempool {
                 guard.total_bytes = guard.total_bytes.saturating_sub(entry.summary.size);
             }
             removed += 1;
+        }
+        while let Some(&(ts, txid)) = guard.early_islock_order.first() {
+            if ts >= cutoff {
+                break;
+            }
+            guard.early_islock_order.pop_first();
+            guard.early_islocks.remove(&txid);
         }
         if removed > 0 {
             self.bump_generation(&mut guard);
@@ -754,5 +792,100 @@ mod tests {
 
         assert_eq!(mp.evict_confirmed(&[tx_a_id]), 1);
         assert_eq!(mp.stats(), (0, 0));
+    }
+
+    #[test]
+    fn mempool_rejects_coinbase_empty_enforces_byte_cap_and_expires_early_islocks() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let mp = Mempool::new();
+
+        // Reject coinbase, empty-input, and empty-output transactions.
+        let coinbase = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![1, 1]))],
+            outputs: vec![TxOut::new(Amount::from_sat(1_000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        assert!(mp.insert_tx(coinbase, &store).is_none());
+
+        let no_inputs = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: Vec::new(),
+            outputs: vec![TxOut::new(Amount::from_sat(1_000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        assert!(mp.insert_tx(no_inputs, &store).is_none());
+
+        let no_outputs = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(
+                OutPoint::new(Txid::from_bytes([1u8; 32]), 0),
+                ScriptBuf::new(),
+            )],
+            outputs: Vec::new(),
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        assert!(mp.insert_tx(no_outputs, &store).is_none());
+
+        // Aggregate 64 MiB byte ceiling evicts oldest entries when exceeded.
+        let mut inserted_ids = Vec::new();
+        for i in 0u32..36 {
+            let big_tx = Transaction {
+                version: 2,
+                tx_type: TxType::Normal,
+                inputs: vec![TxIn::new(
+                    OutPoint::new(Txid::from_bytes([2u8; 32]), i),
+                    ScriptBuf::from_bytes(vec![0xaa; 1_900_000]),
+                )],
+                outputs: vec![TxOut::new(Amount::from_sat(1_000), ScriptBuf::new())],
+                lock_time: i,
+                extra_payload: Vec::new(),
+            };
+            let id = big_tx.txid();
+            assert!(mp.insert_tx(big_tx, &store).is_some());
+            inserted_ids.push(id);
+        }
+        let (count, bytes) = mp.stats();
+        assert!(
+            bytes <= MAX_MEMPOOL_TOTAL_BYTES,
+            "mempool bytes {bytes} exceeded cap {MAX_MEMPOOL_TOTAL_BYTES}"
+        );
+        assert!(
+            count < 36,
+            "earlier entries should be evicted under byte cap"
+        );
+        assert_eq!(
+            inserted_ids.iter().filter(|id| mp.contains(id)).count(),
+            count
+        );
+        assert!(mp.contains(inserted_ids.last().unwrap()));
+
+        // `early_islocks` enforces FIFO cap and prunes stale entries in `evict_expired`.
+        let stale_id = Txid::from_bytes([0xde; 32]);
+        let fresh_id = Txid::from_bytes([0xef; 32]);
+        assert!(!mp.mark_islock(stale_id));
+        assert!(!mp.mark_islock(fresh_id));
+        {
+            let mut guard = mp.inner.write().unwrap();
+            let old_ts = unix_now().saturating_sub(3600);
+            if let Some(prev_ts) = guard.early_islocks.insert(stale_id, old_ts) {
+                guard.early_islock_order.remove(&(prev_ts, stale_id));
+                guard.early_islock_order.insert((old_ts, stale_id));
+            }
+        }
+        mp.evict_expired(600);
+        {
+            let guard = mp.inner.read().unwrap();
+            assert!(!guard.early_islocks.contains_key(&stale_id));
+            assert!(guard.early_islocks.contains_key(&fresh_id));
+            assert_eq!(guard.early_islocks.len(), guard.early_islock_order.len());
+        }
     }
 }

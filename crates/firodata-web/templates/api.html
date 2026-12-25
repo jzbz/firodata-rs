@@ -163,19 +163,19 @@
           <td class="nowrap"><span class="badge badge-ember">POST</span></td>
           <td class="mono nowrap">/api/v1/tools/decode</td>
           <td class="mono api-param">{"hex":"&lt;raw_tx_hex&gt;"}</td>
-          <td class="api-desc">Decode a raw Firo transaction including Spark and Evolution payloads</td>
+          <td class="api-desc">Decode a raw Firo transaction including Spark and Evolution payloads (max 4 MiB; outputs list capped at 2,000)</td>
         </tr>
         <tr>
           <td class="nowrap"><span class="badge badge-ember">POST</span></td>
           <td class="mono nowrap">/api/v1/tools/broadcast</td>
           <td class="mono api-param">{"hex":"&lt;signed_tx_hex&gt;"}</td>
-          <td class="api-desc">Validate and announce a signed raw transaction over P2P (max 4 MiB)</td>
+          <td class="api-desc">Validate and announce a signed raw transaction over P2P (max 1 MiB)</td>
         </tr>
         <tr>
           <td class="nowrap"><span class="badge badge-ember">POST</span></td>
           <td class="mono nowrap">/api/v1/tools/verify-message</td>
           <td class="mono api-param">{"address":"…","signature":"…","message":"…"}</td>
-          <td class="api-desc">Verify a base64 compact Firo message signature against a transparent address</td>
+          <td class="api-desc">Verify a base64 compact Firo message signature against a transparent address (max 64 KiB body)</td>
         </tr>
       </tbody>
     </table>

@@ -5,10 +5,17 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use axum::body::{Body, Bytes};
-use axum::extract::Path;
+use axum::extract::{Path, Query};
 use axum::http::{HeaderValue, Response, StatusCode, header};
 use rust_embed::Embed;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
+
+/// Optional `?v=<hash>` cache-busting query parameter for static assets.
+#[derive(Deserialize)]
+pub struct AssetQuery {
+    v: Option<String>,
+}
 
 /// Embeds `/public` directly into the `firodata` binary.
 #[derive(Embed)]
@@ -40,7 +47,13 @@ pub fn asset_url(path: &str) -> String {
 }
 
 /// Axum handler serving embedded static assets from `/public/{*path}`.
-pub async fn serve_asset(Path(path): Path<String>) -> Response<Body> {
+///
+/// Emits `immutable` 1-year `Cache-Control` only when the request carries a `?v=<hash>` query
+/// matching the asset's current SHA-256 tag, and a 7-day TTL for unversioned paths (such as fonts).
+pub async fn serve_asset(
+    Path(path): Path<String>,
+    Query(query): Query<AssetQuery>,
+) -> Response<Body> {
     let trimmed = path.trim_start_matches('/');
     let Some(file) = PublicAssets::get(trimmed) else {
         return Response::builder()
@@ -50,6 +63,15 @@ pub async fn serve_asset(Path(path): Path<String>) -> Response<Body> {
     };
 
     let mime = mime_guess::from_path(trimmed).first_or_octet_stream();
+    let is_current_version = query
+        .v
+        .as_deref()
+        .is_some_and(|v| version_map().get(trimmed).is_some_and(|cur| cur == v));
+    let cache_control = if is_current_version {
+        HeaderValue::from_static("public, max-age=31536000, immutable")
+    } else {
+        HeaderValue::from_static("public, max-age=604800")
+    };
     let body = match file.data {
         Cow::Borrowed(slice) => Body::from(Bytes::from_static(slice)),
         Cow::Owned(vec) => Body::from(vec),
@@ -61,10 +83,7 @@ pub async fn serve_asset(Path(path): Path<String>) -> Response<Body> {
             HeaderValue::from_str(mime.as_ref())
                 .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
         )
-        .header(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=31536000, immutable"),
-        )
+        .header(header::CACHE_CONTROL, cache_control)
         .body(body)
         .expect("valid asset response")
 }

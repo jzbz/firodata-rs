@@ -22,8 +22,29 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 
-use crate::pages::decode_extra_payload_pretty;
+use crate::pages::decode_extra_payload_value;
 use crate::state::{AppState, WebCaches, difficulty_from_bits, fmt_firo, tx_type_label};
+
+/// Maximum number of transaction outputs materialized in a `POST /api/v1/tools/decode` response.
+pub const MAX_DECODE_OUTPUTS: usize = 2_000;
+
+/// Maximum base64 length accepted for a 65-byte compact message signature (88 chars + headroom).
+const MAX_VERIFY_SIG_BASE64_LEN: usize = 128;
+
+/// Bounds concurrent blocking `/api/v1/tools/decode` operations across all HTTP clients.
+#[derive(Clone)]
+pub struct DecodeLimiter {
+    permits: Arc<Semaphore>,
+}
+
+impl DecodeLimiter {
+    /// Creates a new [`DecodeLimiter`] allowing up to `max_concurrent` active decodes.
+    pub fn new(max_concurrent: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
+        }
+    }
+}
 
 async fn run_blocking(f: impl FnOnce() -> Response + Send + 'static) -> Response {
     match tokio::task::spawn_blocking(f).await {
@@ -42,21 +63,6 @@ fn json_bytes_response(bytes: Bytes) -> Response {
         bytes,
     )
         .into_response()
-}
-
-/// Serializes a borrowed value directly to an `application/json` response without cloning.
-fn json_ref<T: Serialize>(val: &T) -> Response {
-    match serde_json::to_vec(val) {
-        Ok(bytes) => (
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            )],
-            bytes,
-        )
-            .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
 }
 
 /// `GET /api/v1` — machine-readable index of available API endpoints.
@@ -274,8 +280,7 @@ pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>)
                 "is_locked": loc.is_locked,
                 "vin_count": tx.inputs.len(),
                 "vout_count": tx.outputs.len(),
-                "extra_payload": decode_extra_payload_pretty(&tx)
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()),
+                "extra_payload": decode_extra_payload_value(&tx),
             }))
             .into_response();
         }
@@ -343,9 +348,15 @@ pub async fn api_address(State(state): State<AppState>, Path(addr_str): Path<Str
 }
 
 /// `GET /api/v1/mempool`
-pub async fn api_mempool(State(state): State<AppState>) -> Response {
+pub async fn api_mempool(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
     let snap = state.mempool.snapshot();
-    json_ref(&*snap)
+    if let Some(bytes) = caches.try_mempool_api_json_cached(&snap) {
+        return json_bytes_response(bytes);
+    }
+    run_blocking(move || json_bytes_response(caches.mempool_api_json(&snap))).await
 }
 
 /// `GET /api/v1/spark/names`
@@ -382,7 +393,10 @@ pub async fn api_map_summary(
     Extension(caches): Extension<WebCaches>,
 ) -> Response {
     let snap = state.crawler_snap.load_full();
-    json_bytes_response(caches.map_summary_api_json(&snap))
+    if let Some((_, _, summary)) = caches.try_map_payloads_cached(&snap) {
+        return json_bytes_response(summary);
+    }
+    run_blocking(move || json_bytes_response(caches.map_summary_api_json(&snap))).await
 }
 
 /// `GET /api/v1/map/nodes`
@@ -391,7 +405,10 @@ pub async fn api_map_nodes(
     Extension(caches): Extension<WebCaches>,
 ) -> Response {
     let snap = state.crawler_snap.load_full();
-    json_bytes_response(caches.map_nodes_api_json(&snap))
+    if let Some((_, nodes, _)) = caches.try_map_payloads_cached(&snap) {
+        return json_bytes_response(nodes);
+    }
+    run_blocking(move || json_bytes_response(caches.map_nodes_api_json(&snap))).await
 }
 
 /// `GET /api/v1/charts`
@@ -409,12 +426,45 @@ pub struct HexPayload {
     hex: String,
 }
 
+#[derive(Serialize)]
+struct DecodedTxOutput {
+    vout: usize,
+    value_sat: u64,
+    value_firo: String,
+    address: Option<String>,
+    script_hex: String,
+}
+
+#[derive(Serialize)]
+struct DecodedTxResponse {
+    txid: String,
+    wtxid: String,
+    version: i16,
+    tx_type: &'static str,
+    lock_time: u32,
+    size: usize,
+    vin_count: usize,
+    vout_count: usize,
+    outputs_truncated: bool,
+    outputs: Vec<DecodedTxOutput>,
+    extra_payload: Option<serde_json::Value>,
+}
+
 /// `POST /api/v1/tools/decode` — decodes a raw hex Firo transaction using `firo-rs`.
 pub async fn api_tool_decode(
     State(state): State<AppState>,
+    Extension(decode_limiter): Extension<DecodeLimiter>,
     Json(body): Json<HexPayload>,
 ) -> Response {
+    let Ok(permit) = Arc::clone(&decode_limiter.permits).try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "too many concurrent transaction decode requests" })),
+        )
+            .into_response();
+    };
     run_blocking(move || {
+        let _permit = permit;
         let hex_str = body.hex.trim();
         if hex_str.len() > 8 * 1024 * 1024 {
             return (
@@ -440,36 +490,40 @@ pub async fn api_tool_decode(
                     .into_response();
             }
         };
-        let outputs: Vec<_> = tx
+        let vout_count = tx.outputs.len();
+        let outputs_truncated = vout_count > MAX_DECODE_OUTPUTS;
+        let outputs: Vec<DecodedTxOutput> = tx
             .outputs
             .iter()
+            .take(MAX_DECODE_OUTPUTS)
             .enumerate()
             .map(|(i, o)| {
                 let addr = AddrKey::from_script(&o.script_pubkey, state.network)
                     .and_then(|k| k.to_address(state.network))
                     .map(|a| a.to_string());
-                json!({
-                    "vout": i,
-                    "value_sat": o.value.to_sat(),
-                    "value_firo": fmt_firo(o.value.to_sat()),
-                    "address": addr,
-                    "script_hex": hex::encode(o.script_pubkey.as_bytes()),
-                })
+                DecodedTxOutput {
+                    vout: i,
+                    value_sat: o.value.to_sat(),
+                    value_firo: fmt_firo(o.value.to_sat()),
+                    address: addr,
+                    script_hex: hex::encode(o.script_pubkey.as_bytes()),
+                }
             })
             .collect();
 
-        Json(json!({
-            "txid": tx.txid().to_string(),
-            "wtxid": tx.wtxid().to_string(),
-            "version": tx.version,
-            "tx_type": tx_type_label(tx.tx_type.to_i16()),
-            "lock_time": tx.lock_time,
-            "size": bytes.len(),
-            "vin_count": tx.inputs.len(),
-            "outputs": outputs,
-            "extra_payload": decode_extra_payload_pretty(&tx)
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()),
-        }))
+        Json(DecodedTxResponse {
+            txid: tx.txid().to_string(),
+            wtxid: tx.wtxid().to_string(),
+            version: tx.version,
+            tx_type: tx_type_label(tx.tx_type.to_i16()),
+            lock_time: tx.lock_time,
+            size: bytes.len(),
+            vin_count: tx.inputs.len(),
+            vout_count,
+            outputs_truncated,
+            outputs,
+            extra_payload: decode_extra_payload_value(&tx),
+        })
         .into_response()
     })
     .await
@@ -513,6 +567,17 @@ pub async fn api_tool_broadcast(
                     .into_response();
             }
         };
+        if let Err(reason) = firodata_sync::live::validate_broadcast_tx(&tx) {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": reason }))).into_response();
+        }
+        let txid = tx.txid();
+        if matches!(state.store.get_tx_loc(&txid), Ok(Some(_))) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "transaction is already confirmed on-chain" })),
+            )
+                .into_response();
+        }
         let txid = match state.broadcaster.try_queue_broadcast(tx) {
             Ok(id) => id,
             Err(msg) => {
@@ -550,8 +615,15 @@ pub async fn api_tool_verify_message(
             )
                 .into_response();
         };
-        let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(body.signature.trim())
-        else {
+        let sig_trimmed = body.signature.trim();
+        if sig_trimmed.len() > MAX_VERIFY_SIG_BASE64_LEN {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "signature exceeds maximum length" })),
+            )
+                .into_response();
+        }
+        let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(sig_trimmed) else {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "invalid base64 signature" })),

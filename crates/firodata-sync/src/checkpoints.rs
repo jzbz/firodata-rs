@@ -89,11 +89,41 @@ pub const MAINNET_CHECKPOINTS: &[Checkpoint] = &[
     ),
 ];
 
+/// Verified Firo Testnet checkpoints spanning genesis through FiroPoW activation (`37_305`)
+/// and Spark Names activation (`174_000`), preventing pre-FiroPoW header poisoning on `--testnet`.
+pub const TESTNET_CHECKPOINTS: &[Checkpoint] = &[
+    cp(
+        0,
+        b"aa22adcc12becaf436027ffe62a8fb21b234c58c23865291e5dc52cf53f64fca",
+    ),
+    cp(
+        1,
+        b"8820beb78395056127843d3fc6cc94279f16fcd13f5b64c4c3054f0926009f34",
+    ),
+    cp(
+        37_305,
+        b"6a8209e3e67a15f9cde304b5e199506c80dc0ec6db0a38e39ecb86d87657e7b9",
+    ),
+    cp(
+        50_000,
+        b"4fc9d498144192b80496c74a2bc08b2d012df12e985d37ac4cedc35f92e88149",
+    ),
+    cp(
+        174_000,
+        b"bd18b74e14cb0ccc2f51390f9f9f1c598d982b30a9ccddb38bade6bb92435473",
+    ),
+    cp(
+        240_000,
+        b"dd05b72b306b5bb35168454abe69db7077375d540b6649d91ed3a12b6a1860d2",
+    ),
+];
+
 /// Returns the checkpoint list for `network`.
 pub const fn checkpoints_for(network: Network) -> &'static [Checkpoint] {
     match network {
         Network::Mainnet => MAINNET_CHECKPOINTS,
-        Network::Testnet | Network::Devnet | Network::Regtest => &[],
+        Network::Testnet => TESTNET_CHECKPOINTS,
+        Network::Devnet | Network::Regtest => &[],
     }
 }
 
@@ -237,6 +267,21 @@ mod tests {
         assert_eq!(
             next_checkpoint_above(Network::Mainnet, 341_100).map(|c| c.height),
             Some(419_264)
+        );
+
+        let testnet_genesis = Network::Testnet.params().genesis_hash;
+        verify_checkpoint(Network::Testnet, 0, testnet_genesis).unwrap();
+        assert!(verify_checkpoint(Network::Testnet, 0, BlockHash::ZERO).is_err());
+        assert!(
+            TESTNET_CHECKPOINTS
+                .windows(2)
+                .all(|w| w[0].height < w[1].height),
+            "TESTNET_CHECKPOINTS must be strictly sorted by ascending height"
+        );
+        assert!(is_checkpoint_height(Network::Testnet, 37_305));
+        assert_eq!(
+            next_checkpoint_above(Network::Testnet, 1).map(|c| c.height),
+            Some(37_305)
         );
     }
 

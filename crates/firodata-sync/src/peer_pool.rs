@@ -157,6 +157,7 @@ pub async fn connect_best_full_node_with_shutdown(
     timeout: Duration,
     shutdown: &watch::Receiver<bool>,
 ) -> Result<(PeerConnection, ConnectedPeerInfo)> {
+    let dial_timeout = timeout.min(Duration::from_secs(5));
     let mut stop_rx = shutdown.clone();
     for &addr in candidates {
         if *stop_rx.borrow_and_update() {
@@ -165,7 +166,7 @@ pub async fn connect_best_full_node_with_shutdown(
         let conn_res = tokio::select! {
             biased;
             () = crate::wait_for_shutdown(&mut stop_rx) => return Err(SyncError::Shutdown),
-            res = connect_peer(addr, network, start_height, timeout) => res,
+            res = connect_peer(addr, network, start_height, dial_timeout) => res,
         };
         match conn_res {
             Ok((conn, info)) if info.is_full_node() => {

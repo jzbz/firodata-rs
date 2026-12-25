@@ -18,7 +18,7 @@ use firo::hashes::Sha256dEngine;
 use firo::p2p::{NetworkMessage, PeerConnection};
 use firo::primitives::block::compute_merkle_root;
 use firo::primitives::encoding::{Encodable, deserialize};
-use firo::{BlockHash, Network, Txid};
+use firo::{BlockHash, Network, TxType, Txid};
 use firodata_db::ChainStore;
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
@@ -361,7 +361,7 @@ impl SyncEngine {
 /// Fetches and cryptographically verifies the full Deterministic Masternode List
 /// and active LLMQ quorums at `target_height` via DIP4 `getmnlistd` -> `mnlistdiff`.
 pub async fn sync_masternode_list(
-    store: &ChainStore,
+    store: &Arc<ChainStore>,
     peer: &mut PeerConnection,
     target_height: u32,
 ) -> Result<()> {
@@ -370,7 +370,7 @@ pub async fn sync_masternode_list(
 }
 
 async fn sync_masternode_list_with_shutdown(
-    store: &ChainStore,
+    store: &Arc<ChainStore>,
     peer: &mut PeerConnection,
     target_height: u32,
     shutdown: &watch::Receiver<bool>,
@@ -421,66 +421,88 @@ async fn sync_masternode_list_with_shutdown(
         }
     };
 
-    if diff.block_hash != target_hash {
-        return Err(SyncError::Protocol(format!(
-            "mnlistdiff block_hash mismatch: expected {target_hash}, got {}",
-            diff.block_hash
-        )));
-    }
+    let expected_merkle_root = block_meta.merkle_root;
+    let store_bg = Arc::clone(store);
+    let (mn_count, quorum_count) =
+        tokio::task::spawn_blocking(move || -> Result<(usize, usize)> {
+            if diff.block_hash != target_hash {
+                return Err(SyncError::Protocol(format!(
+                    "mnlistdiff block_hash mismatch: expected {target_hash}, got {}",
+                    diff.block_hash
+                )));
+            }
 
-    let (pmt_root, pmt_matches) = diff.cb_tx_merkle_tree.extract_matches()?;
-    if *pmt_root.as_bytes() != block_meta.merkle_root
-        || pmt_matches.len() != 1
-        || pmt_matches[0].as_bytes() != diff.cb_tx.txid().as_bytes()
-    {
-        return Err(SyncError::Protocol(
-            "mnlistdiff partial merkle tree proof did not verify against block merkle root".into(),
-        ));
-    }
-
-    let cbtx: CbTx = deserialize(&diff.cb_tx.extra_payload)
-        .map_err(|e| SyncError::Protocol(format!("failed decoding CbTx: {e}")))?;
-    let mn_list = SimplifiedMnList::new(BlockHash::ZERO).apply_diff(&diff)?;
-    let (mn_root, mutated) = mn_list.calc_merkle_root();
-    if mutated || mn_root != cbtx.merkle_root_mn_list {
-        return Err(SyncError::Protocol(
-            "computed MN list merkle root did not match CbTx.merkle_root_mn_list".into(),
-        ));
-    }
-
-    match cbtx.merkle_root_quorums {
-        Some(expected_q_root) => {
-            let mut q_leaves: Vec<Txid> = diff
-                .new_quorums
-                .iter()
-                .map(|qc| {
-                    let mut engine = Sha256dEngine::new();
-                    let _ = qc.consensus_encode(&mut engine);
-                    Txid::from_bytes(engine.finalize().to_bytes())
-                })
-                .collect();
-            q_leaves.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-            let (q_root, q_mutated) = compute_merkle_root(&q_leaves);
-            if q_mutated || q_root != expected_q_root {
+            if !diff.cb_tx.is_coinbase() || diff.cb_tx.tx_type != TxType::Coinbase {
                 return Err(SyncError::Protocol(
-                    "computed LLMQ quorum merkle root did not match CbTx.merkle_root_quorums"
+                    "mnlistdiff cb_tx must be a coinbase CbTx transaction".into(),
+                ));
+            }
+
+            let (pmt_root, pmt_matches) = diff.cb_tx_merkle_tree.extract_matches_with_indices()?;
+            if *pmt_root.as_bytes() != expected_merkle_root
+                || pmt_matches.len() != 1
+                || pmt_matches[0].0 != 0
+                || pmt_matches[0].1.as_bytes() != diff.cb_tx.txid().as_bytes()
+            {
+                return Err(SyncError::Protocol(
+                    "mnlistdiff partial merkle tree proof did not verify coinbase at index 0"
                         .into(),
                 ));
             }
-        }
-        None if !diff.new_quorums.is_empty() => {
-            return Err(SyncError::Protocol(
-                "mnlistdiff contained quorums but CbTx has no merkle_root_quorums".into(),
-            ));
-        }
-        None => {}
-    }
 
-    store.update_masternodes(target_height, &mn_list, &diff.new_quorums)?;
+            let cbtx: CbTx = deserialize(&diff.cb_tx.extra_payload)
+                .map_err(|e| SyncError::Protocol(format!("failed decoding CbTx: {e}")))?;
+            if u32::try_from(cbtx.height) != Ok(target_height) {
+                return Err(SyncError::Protocol(format!(
+                    "mnlistdiff CbTx height {} does not match target height {target_height}",
+                    cbtx.height
+                )));
+            }
+
+            let mn_list = SimplifiedMnList::new(BlockHash::ZERO).apply_diff(&diff)?;
+            let (mn_root, mutated) = mn_list.calc_merkle_root();
+            if mutated || mn_root != cbtx.merkle_root_mn_list {
+                return Err(SyncError::Protocol(
+                    "computed MN list merkle root did not match CbTx.merkle_root_mn_list".into(),
+                ));
+            }
+
+            match cbtx.merkle_root_quorums {
+                Some(expected_q_root) => {
+                    let mut q_leaves: Vec<Txid> = diff
+                        .new_quorums
+                        .iter()
+                        .map(|qc| {
+                            let mut engine = Sha256dEngine::new();
+                            let _ = qc.consensus_encode(&mut engine);
+                            Txid::from_bytes(engine.finalize().to_bytes())
+                        })
+                        .collect();
+                    q_leaves.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                    let (q_root, q_mutated) = compute_merkle_root(&q_leaves);
+                    if q_mutated || q_root != expected_q_root {
+                        return Err(SyncError::Protocol(
+                        "computed LLMQ quorum merkle root did not match CbTx.merkle_root_quorums"
+                            .into(),
+                    ));
+                    }
+                }
+                None if !diff.new_quorums.is_empty() => {
+                    return Err(SyncError::Protocol(
+                        "mnlistdiff contained quorums but CbTx has no merkle_root_quorums".into(),
+                    ));
+                }
+                None => {}
+            }
+
+            store_bg.update_masternodes(target_height, &mn_list, &diff.new_quorums)?;
+            Ok((mn_list.len(), diff.new_quorums.len()))
+        })
+        .await
+        .map_err(|e| SyncError::Protocol(format!("mnlistdiff verification task failed: {e}")))??;
+
     info!(
-        "verified and persisted {} masternodes and {} LLMQ quorums at height {target_height}",
-        mn_list.len(),
-        diff.new_quorums.len()
+        "verified and persisted {mn_count} masternodes and {quorum_count} LLMQ quorums at height {target_height}",
     );
     Ok(())
 }
@@ -542,7 +564,8 @@ mod tests {
     #[tokio::test]
     async fn sync_masternode_list_verifies_quorum_merkle_root_and_clears_stale_quorums() {
         let dir = tempdir().unwrap();
-        let store = ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap());
         let genesis = Block::genesis(Network::Regtest);
 
         let good_quorum = test_commitment(0x22, LlmqType::Llmq5_60);
@@ -636,6 +659,156 @@ mod tests {
         let stored = store.list_quorums().unwrap();
         assert_eq!(stored.len(), 1, "stale quorums must be cleared on refresh");
         assert_eq!(stored[0].quorum_hash, *good_quorum.quorum_hash.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn sync_masternode_list_rejects_non_coinbase_leaf_and_mismatched_cbtx_height() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap());
+        let genesis = Block::genesis(Network::Regtest);
+
+        let real_quorum = test_commitment(0x22, LlmqType::Llmq5_60);
+        let rogue_quorum = test_commitment(0x99, LlmqType::Llmq5_60);
+
+        let (real_q_root, _) = compute_merkle_root(&[commitment_leaf(&real_quorum)]);
+        let real_cbtx = CbTx {
+            version: 2,
+            height: 1,
+            merkle_root_mn_list: MerkleRoot::ZERO,
+            merkle_root_quorums: Some(real_q_root),
+        };
+        let mut real_extra = Vec::new();
+        real_cbtx.consensus_encode(&mut real_extra).unwrap();
+
+        let mut sig = ScriptBuf::new();
+        sig.push_int(1);
+        let real_cb = Transaction {
+            version: 3,
+            tx_type: TxType::Coinbase,
+            inputs: vec![TxIn::new(OutPoint::NULL, sig)],
+            outputs: vec![TxOut::new(Amount::from_sat(50_0000_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: real_extra,
+        };
+
+        // Second tx in the same block is NOT a coinbase, but carries a fake CbTx payload
+        // committing to a rogue quorum.
+        let (rogue_q_root, _) = compute_merkle_root(&[commitment_leaf(&rogue_quorum)]);
+        let rogue_cbtx = CbTx {
+            version: 2,
+            height: 1,
+            merkle_root_mn_list: MerkleRoot::ZERO,
+            merkle_root_quorums: Some(rogue_q_root),
+        };
+        let mut rogue_extra = Vec::new();
+        rogue_cbtx.consensus_encode(&mut rogue_extra).unwrap();
+        let non_cb_tx = Transaction {
+            version: 3,
+            tx_type: TxType::Coinbase,
+            inputs: vec![TxIn::new(
+                OutPoint::new(firo::Txid::from_bytes([0xaa; 32]), 0),
+                ScriptBuf::new(),
+            )],
+            outputs: vec![TxOut::new(Amount::from_sat(1_000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: rogue_extra,
+        };
+
+        let real_cb_id = real_cb.txid();
+        let non_cb_id = non_cb_tx.txid();
+        let (mr, _) = compute_merkle_root(&[real_cb_id, non_cb_id]);
+        let blk1 = Block {
+            header: BlockHeader {
+                version: 2,
+                prev_blockhash: genesis.block_hash(),
+                merkle_root: mr,
+                time: genesis.header.time + 150,
+                bits: 0x207f_ffff,
+                pow: HeaderPow::Legacy { nonce: 1 },
+            },
+            transactions: vec![real_cb.clone(), non_cb_tx.clone()],
+        };
+        let target_hash = blk1.block_hash();
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+
+        // PMT matching leaf index 1 (`non_cb_tx`) under the real block merkle root:
+        // bits (LSB first): root=1, left(leaf0)=0, right(leaf1)=1 -> 0b0000_0101 = 0x05.
+        let pmt_leaf1 = PartialMerkleTree {
+            total_transactions: 2,
+            hashes: vec![
+                Uint256::from_bytes(*real_cb_id.as_bytes()),
+                Uint256::from_bytes(*non_cb_id.as_bytes()),
+            ],
+            flags: vec![0x05],
+        };
+        let leaf1_diff = MnListDiff {
+            base_block_hash: genesis.block_hash(),
+            block_hash: target_hash,
+            cb_tx_merkle_tree: pmt_leaf1,
+            cb_tx: non_cb_tx,
+            deleted_mns: Vec::new(),
+            mn_list: Vec::new(),
+            deleted_quorums: Vec::new(),
+            new_quorums: vec![rogue_quorum],
+        };
+        let mut leaf1_peer = mock_mnlist_peer(leaf1_diff).await;
+        assert!(
+            sync_masternode_list(&store, &mut leaf1_peer, 1)
+                .await
+                .is_err(),
+            "mnlistdiff proving a non-coinbase transaction at leaf index 1 must be rejected"
+        );
+
+        // Also reject a coinbase at leaf index 0 whose CbTx height disagrees with target_height.
+        let wrong_h_cbtx = CbTx {
+            version: 2,
+            height: 999,
+            merkle_root_mn_list: MerkleRoot::ZERO,
+            merkle_root_quorums: Some(real_q_root),
+        };
+        let mut wrong_h_extra = Vec::new();
+        wrong_h_cbtx.consensus_encode(&mut wrong_h_extra).unwrap();
+        let mut wrong_h_cb = real_cb;
+        wrong_h_cb.extra_payload = wrong_h_extra;
+        let wrong_h_id = wrong_h_cb.txid();
+        let (mr2, _) = compute_merkle_root(&[wrong_h_id]);
+        let blk2 = Block {
+            header: BlockHeader {
+                version: 2,
+                prev_blockhash: target_hash,
+                merkle_root: mr2,
+                time: blk1.header.time + 150,
+                bits: 0x207f_ffff,
+                pow: HeaderPow::Legacy { nonce: 2 },
+            },
+            transactions: vec![wrong_h_cb.clone()],
+        };
+        store.connect_blocks_batch(&[(2, &blk2)]).unwrap();
+        let pmt_wrong_h = PartialMerkleTree {
+            total_transactions: 1,
+            hashes: vec![Uint256::from_bytes(*wrong_h_id.as_bytes())],
+            flags: vec![0x01],
+        };
+        let wrong_h_diff = MnListDiff {
+            base_block_hash: genesis.block_hash(),
+            block_hash: blk2.block_hash(),
+            cb_tx_merkle_tree: pmt_wrong_h,
+            cb_tx: wrong_h_cb,
+            deleted_mns: Vec::new(),
+            mn_list: Vec::new(),
+            deleted_quorums: Vec::new(),
+            new_quorums: vec![real_quorum],
+        };
+        let mut wrong_h_peer = mock_mnlist_peer(wrong_h_diff).await;
+        assert!(
+            sync_masternode_list(&store, &mut wrong_h_peer, 2)
+                .await
+                .is_err(),
+            "mnlistdiff with cbtx.height != target_height must be rejected"
+        );
     }
 
     #[tokio::test]
@@ -921,7 +1094,8 @@ mod tests {
     #[tokio::test]
     async fn mnlist_sync_aborts_on_non_matching_flood() {
         let dir = tempdir().unwrap();
-        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
         let genesis = Block::genesis(Network::Mainnet);
         store.connect_blocks_batch(&[(0, &genesis)]).unwrap();
 

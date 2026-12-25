@@ -178,6 +178,10 @@ EOF
   [[ "$(cat "$target_path" 2>/dev/null || true)" == "$expected" ]]
 }
 
+is_loopback_listen() {
+  [[ "$1" =~ ^(127\.[0-9.]+|\[::1\]|localhost):[0-9]+$ ]]
+}
+
 write_firodata_env_file() {
   local target_path="$1"
   local do_chown="${2:-1}"
@@ -189,13 +193,20 @@ write_firodata_env_file() {
     return 0
   fi
 
+  local trust_proxy="false"
+  if is_loopback_listen "$LISTEN"; then
+    trust_proxy="true"
+  else
+    warn "--listen ${LISTEN} is non-loopback; setting FIRODATA_TRUST_PROXY=false so X-Real-IP cannot be spoofed directly"
+  fi
+
   cat >"$target_path" <<EOF
 ${CADDY_MARKER}
 FIRODATA_NETWORK=${NETWORK}
 FIRODATA_DATA_DIR=${DATA_DIR}
 FIRODATA_CACHE_MB=${CACHE_MB}
 FIRODATA_LISTEN=${LISTEN}
-FIRODATA_TRUST_PROXY=true
+FIRODATA_TRUST_PROXY=${trust_proxy}
 MIMALLOC_ALLOW_THP=0
 MIMALLOC_ABANDONED_RECLAIM_ON_FREE=1
 MIMALLOC_ARENA_PURGE_MULT=1
@@ -549,9 +560,6 @@ ${SITE_ADDR} {
 		header_up -X-Forwarded-For
 		header_up X-Real-IP {remote_host}
 	}
-
-	@assets path /public/*
-	header @assets Cache-Control "public, max-age=604800"
 
 	header {
 		-Server

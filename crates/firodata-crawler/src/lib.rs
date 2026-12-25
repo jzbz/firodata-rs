@@ -23,7 +23,8 @@ use firo::evo::ServiceAddr;
 use firo::p2p::{AddrV2, NetworkMessage, PeerConfig, PeerConnection, TimestampedNetAddr};
 use firodata_db::{ChainStore, CrawledNode, CrawlerStore};
 use tokio::net::lookup_host;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 pub use arti::ArtiDialer;
@@ -41,6 +42,10 @@ const MAX_ENDPOINTS_PER_SUBNET: usize = 4;
 const MAX_NEW_CANDIDATES_PER_CYCLE: usize = 4_096;
 /// Retention window for cached GeoIP entries before pruning (30 days).
 const GEO_RETENTION_SECS: u64 = 30 * 24 * 3600;
+/// Maximum non-matching P2P frames tolerated while awaiting `addr`/`addrv2` replies in `probe_node`.
+const MAX_NON_MATCHING_FRAMES: usize = 256;
+/// Maximum sanitized `user_agent` character length persisted from remote P2P peers.
+const MAX_USER_AGENT_CHARS: usize = 128;
 /// Maximum cached GeoIP entries retained in `crawler.redb`.
 const MAX_GEO_CACHE_ENTRIES: usize = 100_000;
 
@@ -345,9 +350,9 @@ impl NetworkCrawler {
             mn_endpoints.len()
         );
 
-        // 3. Multi-pass concurrent probing.
-        let clearnet_sem = Arc::new(Semaphore::new(self.cfg.max_concurrent_clearnet.max(1)));
-        let onion_sem = Arc::new(Semaphore::new(self.cfg.max_concurrent_onion.max(1)));
+        // 3. Multi-pass concurrent probing with bounded `JoinSet` concurrency.
+        let max_clearnet = self.cfg.max_concurrent_clearnet.max(1);
+        let max_onion = self.cfg.max_concurrent_onion.max(1);
         let mut probed_this_cycle: HashSet<String> = HashSet::new();
         let mut onion_probed_this_cycle = 0usize;
 
@@ -422,96 +427,163 @@ impl NetworkCrawler {
                 v6_t,
                 onion_t,
             );
-            let mut handles = Vec::with_capacity(targets.len());
-
+            let mut clearnet_queue = Vec::with_capacity(targets.len());
+            let mut onion_queue = Vec::new();
             for node in targets {
                 probed_this_cycle.insert(node.key.clone());
                 if node.net_type == "onion" {
                     onion_probed_this_cycle += 1;
+                    onion_queue.push(node);
+                } else {
+                    clearnet_queue.push(node);
                 }
-                let sem = if node.net_type == "onion" {
-                    Arc::clone(&onion_sem)
-                } else {
-                    Arc::clone(&clearnet_sem)
-                };
-                let network = self.cfg.network;
-                let probe_timeout = if node.net_type == "onion" {
-                    self.cfg.onion_timeout
-                } else {
-                    self.cfg.probe_timeout
-                };
-                let addr_wait = self.cfg.addr_wait;
-                let onion = self.onion.clone();
-                let mut task_shutdown = shutdown.clone();
+            }
+            let mut clearnet_iter = clearnet_queue.into_iter();
+            let mut onion_iter = onion_queue.into_iter();
+            let mut join_set: JoinSet<(bool, Option<ProbeOutcome>)> = JoinSet::new();
+            let mut active_clearnet = 0usize;
+            let mut active_onion = 0usize;
 
-                handles.push(tokio::spawn(async move {
+            let spawn_probe =
+                |set: &mut JoinSet<(bool, Option<ProbeOutcome>)>,
+                 node: CrawledNode,
+                 is_onion: bool,
+                 network: Network,
+                 probe_timeout: Duration,
+                 addr_wait: Duration,
+                 onion: Option<OnionTransport>,
+                 mut task_shutdown: watch::Receiver<bool>| {
+                    set.spawn(async move {
                     if *task_shutdown.borrow_and_update() {
-                        return None;
-                    }
-                    let permit = tokio::select! {
-                        biased;
-                        () = wait_for_shutdown(&mut task_shutdown) => return None,
-                        res = sem.acquire_owned() => res.ok()?,
-                    };
-                    if *task_shutdown.borrow_and_update() {
-                        return None;
+                        return (is_onion, None);
                     }
                     let outcome = tokio::select! {
                         biased;
                         () = wait_for_shutdown(&mut task_shutdown) => None,
                         res = probe_node(node, network, probe_timeout, addr_wait, onion) => Some(res),
                     };
-                    drop(permit);
-                    outcome
-                }));
+                    (is_onion, outcome)
+                });
+                };
+
+            while active_clearnet < max_clearnet {
+                let Some(node) = clearnet_iter.next() else {
+                    break;
+                };
+                active_clearnet += 1;
+                spawn_probe(
+                    &mut join_set,
+                    node,
+                    false,
+                    self.cfg.network,
+                    self.cfg.probe_timeout,
+                    self.cfg.addr_wait,
+                    self.onion.clone(),
+                    shutdown.clone(),
+                );
+            }
+            while active_onion < max_onion {
+                let Some(node) = onion_iter.next() else {
+                    break;
+                };
+                active_onion += 1;
+                spawn_probe(
+                    &mut join_set,
+                    node,
+                    true,
+                    self.cfg.network,
+                    self.cfg.onion_timeout,
+                    self.cfg.addr_wait,
+                    self.onion.clone(),
+                    shutdown.clone(),
+                );
             }
 
             let mut pass_reachable = 0usize;
             let mut pass_discovered = 0usize;
-            let probe_done_now = unix_now();
             let mut newly_failed = Vec::new();
             let mut newly_succeeded = Vec::new();
 
-            for h in handles {
-                if let Ok(Some(outcome)) = h.await {
-                    if outcome.reachable {
-                        pass_reachable += 1;
-                        newly_succeeded.push(outcome.key.clone());
-                        if let Some(entry) = nodes.get_mut(&outcome.key) {
-                            entry.user_agent = outcome.user_agent;
-                            entry.protocol_version = outcome.protocol_version;
-                            entry.services = outcome.services;
-                            entry.start_height = outcome.start_height;
-                            entry.latency_ms = outcome.latency_ms;
-                            entry.last_seen = probe_done_now;
-                            entry.last_success = probe_done_now;
-                        }
-                        for disc in outcome.discovered {
-                            if disc.net_type == "onion"
-                                && (self.onion.is_none() || disc.port != default_port)
-                            {
-                                continue;
+            while let Some(res) = join_set.join_next().await {
+                if let Ok((is_onion, outcome_opt)) = res {
+                    if is_onion {
+                        active_onion = active_onion.saturating_sub(1);
+                    } else {
+                        active_clearnet = active_clearnet.saturating_sub(1);
+                    }
+                    if !*shutdown.borrow() {
+                        if is_onion {
+                            if let Some(node) = onion_iter.next() {
+                                active_onion += 1;
+                                spawn_probe(
+                                    &mut join_set,
+                                    node,
+                                    true,
+                                    self.cfg.network,
+                                    self.cfg.onion_timeout,
+                                    self.cfg.addr_wait,
+                                    self.onion.clone(),
+                                    shutdown.clone(),
+                                );
                             }
-                            if new_candidates_this_cycle >= MAX_NEW_CANDIDATES_PER_CYCLE {
-                                break;
-                            }
-                            if insert_candidate(
-                                &mut nodes,
-                                &mut subnet_counts,
-                                &disc,
-                                probe_done_now,
+                        } else if let Some(node) = clearnet_iter.next() {
+                            active_clearnet += 1;
+                            spawn_probe(
+                                &mut join_set,
+                                node,
                                 false,
-                                self.cfg.max_nodes,
-                            ) {
-                                pass_discovered += 1;
-                                new_candidates_this_cycle += 1;
-                            }
+                                self.cfg.network,
+                                self.cfg.probe_timeout,
+                                self.cfg.addr_wait,
+                                self.onion.clone(),
+                                shutdown.clone(),
+                            );
                         }
-                    } else if nodes.get(&outcome.key).is_some_and(|n| n.last_success == 0) {
-                        newly_failed.push(outcome.key);
+                    }
+
+                    let probe_done_now = unix_now();
+                    if let Some(outcome) = outcome_opt {
+                        if outcome.reachable {
+                            pass_reachable += 1;
+                            newly_succeeded.push(outcome.key.clone());
+                            if let Some(entry) = nodes.get_mut(&outcome.key) {
+                                entry.user_agent = outcome.user_agent;
+                                entry.protocol_version = outcome.protocol_version;
+                                entry.services = outcome.services;
+                                entry.start_height = outcome.start_height;
+                                entry.latency_ms = outcome.latency_ms;
+                                entry.last_seen = probe_done_now;
+                                entry.last_success = probe_done_now;
+                            }
+                            for disc in outcome.discovered {
+                                if disc.port != default_port {
+                                    continue;
+                                }
+                                if disc.net_type == "onion" && self.onion.is_none() {
+                                    continue;
+                                }
+                                if new_candidates_this_cycle >= MAX_NEW_CANDIDATES_PER_CYCLE {
+                                    break;
+                                }
+                                if insert_candidate(
+                                    &mut nodes,
+                                    &mut subnet_counts,
+                                    &disc,
+                                    probe_done_now,
+                                    false,
+                                    self.cfg.max_nodes,
+                                ) {
+                                    pass_discovered += 1;
+                                    new_candidates_this_cycle += 1;
+                                }
+                            }
+                        } else if nodes.get(&outcome.key).is_some_and(|n| n.last_success == 0) {
+                            newly_failed.push(outcome.key);
+                        }
                     }
                 }
             }
+            let probe_done_now = unix_now();
 
             if !newly_failed.is_empty() || !newly_succeeded.is_empty() {
                 let mut guard = self
@@ -691,7 +763,7 @@ async fn probe_node(
     let (user_agent, protocol_version, services, start_height) =
         conn.peer_version().map_or_else(Default::default, |v| {
             (
-                v.user_agent.clone(),
+                firodata_db::sanitize_peer_str(&v.user_agent, MAX_USER_AGENT_CHARS),
                 v.version,
                 v.services.0,
                 v.start_height,
@@ -705,8 +777,10 @@ async fn probe_node(
     let _ = conn.send(&NetworkMessage::SendAddrV2).await;
 
     // Pipeline `getaddr` immediately after handshake and collect up to 1,000 peers within `addr_wait`.
+    let default_port = network.default_p2p_port();
     let mut discovered = Vec::new();
     let mut onion_discovered = 0usize;
+    let mut non_matching_frames = 0usize;
     if conn.request_addr().await.is_ok() {
         let deadline = Instant::now() + addr_wait;
         while discovered.len() < 1_000 {
@@ -720,7 +794,7 @@ async fn probe_node(
                     let count = entries.len();
                     for e in entries {
                         let sock = e.addr.addr.to_socket_addr();
-                        if sock.port() > 0 && is_routable_ip(sock.ip()) {
+                        if sock.port() == default_port && is_routable_ip(sock.ip()) {
                             discovered.push(DiscoveredAddr {
                                 host: sock.ip().to_string(),
                                 port: sock.port(),
@@ -735,7 +809,7 @@ async fn probe_node(
                 Ok(NetworkMessage::AddrV2(entries)) => {
                     let count = entries.len();
                     for e in entries {
-                        if e.port == 0 {
+                        if e.port != default_port {
                             continue;
                         }
                         match &e.addr {
@@ -771,9 +845,18 @@ async fn probe_node(
                     }
                 }
                 Ok(NetworkMessage::Ping(n)) => {
+                    non_matching_frames += 1;
+                    if non_matching_frames > MAX_NON_MATCHING_FRAMES {
+                        break;
+                    }
                     let _ = conn.send(&NetworkMessage::Pong(n)).await;
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    non_matching_frames += 1;
+                    if non_matching_frames > MAX_NON_MATCHING_FRAMES {
+                        break;
+                    }
+                }
                 Err(_) => break,
             }
         }
@@ -1267,5 +1350,157 @@ mod tests {
         let hydrated2 = snap2.load();
         assert_eq!(hydrated2.nodes[0].country_code, "");
         assert_eq!(hydrated2.summary.countries.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn probe_node_sanitizes_user_agent_enforces_clearnet_default_port_and_caps_getaddr_frames()
+     {
+        use std::net::Ipv4Addr;
+
+        use firo::p2p::{AddrV2Entry, ServiceFlags};
+        use tokio::net::TcpListener;
+
+        let default_port = Network::Regtest.default_p2p_port();
+
+        // Part 1: user_agent control characters/length sanitization + clearnet default-port filter.
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = listener1.accept().await.unwrap();
+            let mut server =
+                PeerConnection::from_stream(sock, Network::Regtest, Duration::from_secs(5));
+            let mut replied = false;
+            while let Ok(msg) = server.recv().await {
+                match msg {
+                    NetworkMessage::Version(mut v) => {
+                        if !replied {
+                            replied = true;
+                            v.nonce = v.nonce.wrapping_add(1);
+                            v.user_agent = format!("\x00/Firo:\r\nEvil\x1f/{}", "a".repeat(200));
+                            let _ = server.send(&NetworkMessage::Version(v)).await;
+                            let _ = server.send(&NetworkMessage::Verack).await;
+                        }
+                    }
+                    NetworkMessage::GetAddr => {
+                        let entries = vec![
+                            AddrV2Entry {
+                                timestamp: 1_750_000_000,
+                                services: ServiceFlags::NETWORK,
+                                addr: AddrV2::Ipv4(Ipv4Addr::new(95, 179, 153, 189)),
+                                port: default_port,
+                            },
+                            AddrV2Entry {
+                                timestamp: 1_750_000_000,
+                                services: ServiceFlags::NETWORK,
+                                addr: AddrV2::Ipv4(Ipv4Addr::new(95, 179, 153, 190)),
+                                port: default_port.wrapping_add(1),
+                            },
+                        ];
+                        let _ = server.send(&NetworkMessage::AddrV2(entries)).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let node1 = CrawledNode {
+            key: canonical_key(&addr1.ip().to_string(), addr1.port()),
+            host: addr1.ip().to_string(),
+            port: addr1.port(),
+            net_type: "ipv4".into(),
+            user_agent: String::new(),
+            protocol_version: 0,
+            services: 0,
+            start_height: 0,
+            latency_ms: 0,
+            is_masternode: false,
+            first_seen: 0,
+            last_seen: 0,
+            last_success: 0,
+        };
+        let outcome1 = probe_node(
+            node1,
+            Network::Regtest,
+            Duration::from_secs(3),
+            Duration::from_secs(2),
+            None,
+        )
+        .await;
+        assert!(outcome1.reachable);
+        assert!(
+            !outcome1.user_agent.chars().any(char::is_control),
+            "user_agent must strip control characters: {:?}",
+            outcome1.user_agent
+        );
+        assert!(outcome1.user_agent.chars().count() <= MAX_USER_AGENT_CHARS);
+        assert_eq!(
+            outcome1.discovered.len(),
+            1,
+            "non-default clearnet gossip port must be filtered out: {:?}",
+            outcome1.discovered
+        );
+        assert_eq!(outcome1.discovered[0].host, "95.179.153.189");
+        assert_eq!(outcome1.discovered[0].port, default_port);
+
+        // Part 2: flooding > MAX_NON_MATCHING_FRAMES Ping frames aborts getaddr loop promptly.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = listener2.accept().await.unwrap();
+            let mut server =
+                PeerConnection::from_stream(sock, Network::Regtest, Duration::from_secs(5));
+            let mut replied = false;
+            while let Ok(msg) = server.recv().await {
+                match msg {
+                    NetworkMessage::Version(mut v) => {
+                        if !replied {
+                            replied = true;
+                            v.nonce = v.nonce.wrapping_add(2);
+                            let _ = server.send(&NetworkMessage::Version(v)).await;
+                            let _ = server.send(&NetworkMessage::Verack).await;
+                        }
+                    }
+                    NetworkMessage::GetAddr => {
+                        for n in 0u64..400 {
+                            if server.send(&NetworkMessage::Ping(n)).await.is_err() {
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let node2 = CrawledNode {
+            key: canonical_key(&addr2.ip().to_string(), addr2.port()),
+            host: addr2.ip().to_string(),
+            port: addr2.port(),
+            net_type: "ipv4".into(),
+            user_agent: String::new(),
+            protocol_version: 0,
+            services: 0,
+            start_height: 0,
+            latency_ms: 0,
+            is_masternode: false,
+            first_seen: 0,
+            last_seen: 0,
+            last_success: 0,
+        };
+        let outcome2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            probe_node(
+                node2,
+                Network::Regtest,
+                Duration::from_secs(3),
+                Duration::from_secs(10),
+                None,
+            ),
+        )
+        .await
+        .expect("probe_node must abort getaddr loop promptly on non-matching frame flood");
+        assert!(outcome2.reachable);
     }
 }

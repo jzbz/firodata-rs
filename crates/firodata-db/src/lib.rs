@@ -9,7 +9,7 @@ pub mod types;
 pub use blobs::{BlockBlobStore, PreparedBlob};
 pub use chain::{
     ChainStore, MAX_UNDO_DEPTH, PreparedBlock, decode_spark_spend_payload, extract_spark_name_data,
-    spark_names_start_block,
+    is_spark_name_active, spark_names_start_block,
 };
 pub use crawler::CrawlerStore;
 pub use error::{DbError, Result};
@@ -297,15 +297,17 @@ mod tests {
         assert_eq!(bob_tot.utxo_count, 1);
         assert_eq!(bob_tot.tx_count, 1);
 
-        // Reverse cursor pagination for Alice.
+        // Reverse cursor pagination for Alice (verifying stored txids too).
         let page1 = store.list_addr_txs(&alice_key, None, 2).unwrap();
         assert_eq!(page1.len(), 2);
         assert_eq!(page1[0].0, 2);
+        assert_eq!(page1[0].3, spend_txid);
         let page2 = store
             .list_addr_txs(&alice_key, Some((page1[1].0, page1[1].1)), 2)
             .unwrap();
         assert_eq!(page2.len(), 1);
         assert_eq!(page2[0].0, 1);
+        assert_eq!(page2[0].3, cb1_txid);
 
         // Roll back block 2 (simulating a 1-block reorg) and verify exact pre-fork state!
         let rolled = store.rollback_to_height(1).unwrap();
@@ -1462,5 +1464,201 @@ mod tests {
             ChainStore::read_status_read_only(dir.path(), Network::Mainnet).is_err(),
             "read_status_read_only must enforce network mismatch"
         );
+    }
+
+    #[test]
+    fn durable_metadata_commits_flush_dirty_blobs_and_skip_noops() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x66; 20]), Network::Mainnet);
+        let genesis = Block::genesis(Network::Mainnet);
+        let cb1 = make_coinbase(1, alice.script_pubkey(), 50_0000_0000);
+        let cb1_txid = cb1.txid();
+        let blk1 = make_block(&genesis, 1_420_000_150, vec![cb1]);
+
+        let prepared = vec![
+            PreparedBlock::from_block(0, genesis).unwrap(),
+            PreparedBlock::from_block(1, blk1.clone()).unwrap(),
+        ];
+        // Non-durable connect writes blobs without fsyncing them yet.
+        store
+            .connect_prepared_blocks_batch(&prepared, false, false)
+            .unwrap();
+        assert_eq!(store.blob_sync_count(), 0);
+
+        // No-op misses must not open durable commits or sync blobs.
+        let gen0 = store.write_generation();
+        assert!(!store.mark_chainlocked(999, &firo::BlockHash::ZERO).unwrap());
+        assert!(
+            !store
+                .mark_tx_islocked(&firo::Txid::from_bytes([0xee; 32]))
+                .unwrap()
+        );
+        assert_eq!(store.blob_sync_count(), 0);
+        assert_eq!(store.write_generation(), gen0);
+
+        // First real durable metadata commit must fsync dirty block blobs before redb commits.
+        assert!(store.mark_chainlocked(1, &blk1.block_hash()).unwrap());
+        assert_eq!(store.blob_sync_count(), 1);
+        let gen1 = store.write_generation();
+        assert!(gen1 > gen0);
+
+        // Duplicate ChainLock returns Ok(true) via read-only pre-check (no extra write_generation bump or sync).
+        assert!(store.mark_chainlocked(1, &blk1.block_hash()).unwrap());
+        assert_eq!(store.blob_sync_count(), 1);
+        assert_eq!(store.write_generation(), gen1);
+
+        // First real InstantSend lock writes once; duplicate returns Ok(true) via read-only pre-check.
+        assert!(store.mark_tx_islocked(&cb1_txid).unwrap());
+        let gen2 = store.write_generation();
+        assert!(gen2 > gen1);
+        assert!(store.mark_tx_islocked(&cb1_txid).unwrap());
+        assert_eq!(store.write_generation(), gen2);
+    }
+
+    #[test]
+    fn backfill_spark_names_is_idempotent_and_expiry_boundary_is_strict() {
+        use firo::Uint256;
+        use firo::primitives::encoding::Encodable;
+        use firo::spark::{SparkNameOperation, SparkNameTxData};
+
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x77; 20]), Network::Mainnet);
+        let genesis = Block::genesis(Network::Mainnet);
+        let cb1 = make_coinbase(1, alice.script_pubkey(), 50_0000_0000);
+        let reg = SparkNameTxData {
+            version: SparkNameTxData::CURRENT_VERSION,
+            inputs_hash: Uint256::from_bytes([0x12; 32]),
+            name: "alice".to_string(),
+            spark_address: "sm1alice".to_string(),
+            address_ownership_proof: vec![1, 2, 3],
+            validity_blocks: 100,
+            additional_info: String::new(),
+            hash_failsafe: 0,
+            operation: SparkNameOperation::Register,
+            old_spark_address: String::new(),
+            transfer_ownership_proof: Vec::new(),
+        };
+        let mut payload = Vec::new();
+        reg.consensus_encode(&mut payload).unwrap();
+        let alias_tx = Transaction {
+            version: 3,
+            tx_type: TxType::Alias,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new())],
+            outputs: vec![TxOut::new(Amount::from_sat(0), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: payload,
+        };
+        let blk1 = make_block(&genesis, 1_750_000_000, vec![cb1, alias_tx]);
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+
+        let rec = store.get_spark_name("alice").unwrap().unwrap();
+        assert_eq!(rec.expires_height, 101);
+        assert!(is_spark_name_active(&rec, 100));
+        assert!(
+            !is_spark_name_active(&rec, 101),
+            "Spark Name expires at height == expires_height per Firo Core"
+        );
+
+        // Repeated backfill runs must clear & rebuild identically without extending expires_height.
+        store.backfill_spark_names().unwrap();
+        store.backfill_spark_names().unwrap();
+        let after = store.get_spark_name("alice").unwrap().unwrap();
+        assert_eq!(after.expires_height, 101);
+        assert_eq!(after, rec);
+    }
+
+    #[test]
+    fn rollback_clears_masternodes_quorums_and_batch_lookups_match_single() {
+        use firo::evo::{
+            DynBitSet, FinalCommitment, LlmqType, ServiceAddr, SimplifiedMnList,
+            SimplifiedMnListEntry,
+        };
+        use firo::{BlockHash, Txid, Uint256};
+
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x88; 20]), Network::Mainnet);
+        let bob = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x99; 20]), Network::Mainnet);
+        let genesis = Block::genesis(Network::Mainnet);
+
+        let cb1 = make_coinbase(1, alice.script_pubkey(), 50_0000_0000);
+        let cb1_txid = cb1.txid();
+        let blk1 = make_block(&genesis, 1_750_000_000, vec![cb1]);
+
+        let cb2 = make_coinbase(2, bob.script_pubkey(), 50_0000_0000);
+        let spend = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(49_9990_0000),
+                bob.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let spend_txid = spend.txid();
+        let blk2 = make_block(&blk1, 1_750_000_150, vec![cb2, spend]);
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+
+        // Batch tx_loc lookup matches single lookups.
+        let missing = firo::Txid::from_bytes([0xfe; 32]);
+        let locs = store
+            .get_tx_locs_batch(&[cb1_txid, spend_txid, missing])
+            .unwrap();
+        assert_eq!(locs[0], store.get_tx_loc(&cb1_txid).unwrap());
+        assert_eq!(locs[1], store.get_tx_loc(&spend_txid).unwrap());
+        assert!(locs[2].is_none());
+
+        // Single-transaction spent-by lookup returns exact spenders per vout.
+        assert_eq!(
+            store.get_spent_by_tx(&cb1_txid, 1).unwrap(),
+            vec![Some((spend_txid, 0))]
+        );
+        assert_eq!(store.get_spent_by_tx(&spend_txid, 1).unwrap(), vec![None]);
+
+        // Populate masternodes & quorums at height 2, then roll back to height 1.
+        let mut mn_list = SimplifiedMnList::new(blk2.block_hash());
+        mn_list.upsert(SimplifiedMnListEntry {
+            pro_reg_tx_hash: Txid::from_bytes([0x11; 32]),
+            confirmed_hash: BlockHash::from_bytes([0x22; 32]),
+            service: ServiceAddr {
+                ip: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 95, 179, 153, 189],
+                port: 8168,
+            },
+            pub_key_operator: [0x33; 48],
+            key_id_voting: PubkeyHash::from_bytes([0x44; 20]),
+            is_valid: true,
+        });
+        let q = FinalCommitment {
+            version: FinalCommitment::CURRENT_VERSION,
+            llmq_type: LlmqType::Llmq5_60,
+            quorum_hash: BlockHash::from_bytes([0x55; 32]),
+            signers: DynBitSet(vec![true; 5]),
+            valid_members: DynBitSet(vec![true; 5]),
+            quorum_public_key: [0x66; 48],
+            quorum_vvec_hash: Uint256::from_bytes([0x77; 32]),
+            quorum_sig: [0x88; 96],
+            members_sig: [0x99; 96],
+        };
+        store.update_masternodes(2, &mn_list, &[q]).unwrap();
+        assert_eq!(store.list_masternodes(10).unwrap().len(), 1);
+        assert_eq!(store.cached_quorums().unwrap().len(), 1);
+        let qgen_before = store.quorum_generation();
+
+        let rb_sum = store.rollback_to_height(1).unwrap();
+        assert!(rb_sum.mn_list_height.is_none());
+        assert_eq!(rb_sum.mn_total, 0);
+        assert_eq!(rb_sum.mn_valid, 0);
+        assert_eq!(store.list_masternodes(10).unwrap().len(), 0);
+        assert_eq!(store.list_quorums().unwrap().len(), 0);
+        assert_eq!(store.cached_quorums().unwrap().len(), 0);
+        assert!(store.quorum_generation() > qgen_before);
     }
 }

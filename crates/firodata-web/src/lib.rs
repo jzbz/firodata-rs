@@ -29,6 +29,9 @@ const DECODE_TX_ROUTE_BODY_LIMIT: usize = 8 * 1024 * 1024 + 64 * 1024;
 const BROADCAST_TX_ROUTE_BODY_LIMIT: usize =
     firodata_sync::live::MAX_BROADCAST_TX_BYTES * 2 + 64 * 1024;
 
+/// Route-scoped HTTP body ceiling for `POST /api/v1/tools/verify-message` (64 KiB).
+const VERIFY_MESSAGE_ROUTE_BODY_LIMIT: usize = 64 * 1024;
+
 /// Builds the complete `firodata-rs` Axum [`Router`] with default rate limiting,
 /// CSP/security headers, and gzip compression.
 pub fn build_router(state: AppState) -> Router {
@@ -43,6 +46,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .with_per_ip_limit(rate_limit.max_ws_per_ip)
         .with_trust_proxy(rate_limit.trust_proxy);
     let dl_limiter = pages::DownloadLimiter::new(rate_limit.max_concurrent_downloads);
+    let decode_limiter = api::DecodeLimiter::new(rate_limit.max_concurrent_decodes);
     let web_caches = state::WebCaches::default();
     Router::new()
         // Static assets embedded at compile time
@@ -87,11 +91,16 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
             post(api::api_tool_broadcast)
                 .layer(DefaultBodyLimit::max(BROADCAST_TX_ROUTE_BODY_LIMIT)),
         )
-        .route("/api/v1/tools/verify-message", post(api::api_tool_verify_message))
+        .route(
+            "/api/v1/tools/verify-message",
+            post(api::api_tool_verify_message)
+                .layer(DefaultBodyLimit::max(VERIFY_MESSAGE_ROUTE_BODY_LIMIT)),
+        )
         // Live WebSocket feed
         .route("/ws", get(api::ws_handler))
         .layer(Extension(ws_limiter))
         .layer(Extension(dl_limiter))
+        .layer(Extension(decode_limiter))
         .layer(Extension(web_caches))
         .with_state(state)
         .layer(middleware::from_fn_with_state(
@@ -1427,8 +1436,8 @@ mod tests {
         .expect("oversized decode within envelope headroom must return structured JSON 413");
         assert!(over_decode_json["error"].as_str().is_some());
 
-        // Non-raw-tx POST routes retain Axum's 2 MiB DefaultBodyLimit.
-        let huge_msg = "a".repeat(2 * 1024 * 1024 + 1024);
+        // `verify-message` enforces a dedicated 64 KiB body limit.
+        let huge_msg = "a".repeat(65 * 1024);
         let verify_resp = app
             .oneshot(
                 Request::builder()
@@ -1629,5 +1638,329 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(1), server_handle).await;
+    }
+
+    #[tokio::test]
+    async fn tools_csv_assets_and_spark_expiry_regression_checks() {
+        use firo::primitives::block::compute_merkle_root;
+        use firo::primitives::encoding::{Encodable, serialize};
+        use firo::primitives::transaction::{OutPoint, TxIn, TxOut};
+        use firo::spark::{SparkNameOperation, SparkNameTxData};
+        use firo::{
+            Amount, BlockHeader, HeaderPow, PubkeyHash, ScriptBuf, Transaction, TransparentAddress,
+            TxType, Uint256,
+        };
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0xab; 20]), Network::Mainnet);
+        let genesis = Block::genesis(Network::Mainnet);
+
+        // Block 1: 1,500 FIRO coinbase to `alice` + Spark Name expiring at height 2.
+        let cb1 = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![1, 1]))],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(1_500 * 100_000_000),
+                alice.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let cb1_hex = hex::encode(serialize(&cb1));
+        let reg = SparkNameTxData {
+            version: SparkNameTxData::CURRENT_VERSION,
+            inputs_hash: Uint256::from_bytes([0x42; 32]),
+            name: "boundaryname".to_string(),
+            spark_address: "sm1boundary".to_string(),
+            address_ownership_proof: vec![1, 2, 3],
+            validity_blocks: 1, // expires_height = 1 + 1 = 2
+            additional_info: String::new(),
+            hash_failsafe: 0,
+            operation: SparkNameOperation::Register,
+            old_spark_address: String::new(),
+            transfer_ownership_proof: Vec::new(),
+        };
+        let mut reg_payload = Vec::new();
+        reg.consensus_encode(&mut reg_payload).unwrap();
+        let alias_tx = Transaction {
+            version: 3,
+            tx_type: TxType::Alias,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new())],
+            outputs: vec![TxOut::new(Amount::from_sat(0), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: reg_payload,
+        };
+        let confirmed_spend = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb1.txid(), 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(1_499 * 100_000_000),
+                alice.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let confirmed_spend_hex = hex::encode(serialize(&confirmed_spend));
+        let (mr1, _) = compute_merkle_root(&[cb1.txid(), alias_tx.txid(), confirmed_spend.txid()]);
+        let blk1 = Block {
+            header: BlockHeader {
+                version: 2,
+                prev_blockhash: genesis.block_hash(),
+                merkle_root: mr1,
+                time: 1_750_000_000,
+                bits: 0x207f_ffff,
+                pow: HeaderPow::Legacy { nonce: 1 },
+            },
+            transactions: vec![cb1, alias_tx, confirmed_spend],
+        };
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+
+        let (events_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            store,
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus {
+                network: "main".into(),
+                header_height: 2,
+                indexed_height: 2,
+                ..Default::default()
+            })),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            events_tx,
+            shutdown: tokio::sync::watch::channel(false).1,
+            network: Network::Mainnet,
+        };
+        let app = build_router(state);
+
+        // 1. CSV export must emit plain numeric delta_firo without thousands commas (5 columns).
+        let csv_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/download/address/{alice}.csv"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csv_resp.status(), StatusCode::OK);
+        let csv_text = String::from_utf8(
+            axum::body::to_bytes(csv_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            csv_text.contains(",+1500.00000000\n"),
+            "CSV delta_firo must omit thousands separators: {csv_text}"
+        );
+        for line in csv_text.lines() {
+            assert_eq!(
+                line.split(',').count(),
+                5,
+                "every CSV line must have exactly 5 columns: {line}"
+            );
+        }
+
+        // 2. Spark Name with expires_height == indexed_height (2) must report Expired/inactive.
+        let api_names = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/spark/names")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let names_json: Vec<serde_json::Value> = serde_json::from_slice(
+            &axum::body::to_bytes(api_names.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(names_json.len(), 1);
+        assert_eq!(names_json[0]["active"].as_bool(), Some(false));
+
+        let html_names = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/names")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let html_names_str = String::from_utf8(
+            axum::body::to_bytes(html_names.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html_names_str.contains("Expired"));
+        assert!(html_names_str.contains("0 active · 1 total"));
+
+        // 3. Static asset Cache-Control: immutable iff ?v= matches current hash.
+        let unversioned = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/public/css/main.css")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            unversioned
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=604800")
+        );
+        let stale_v = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/public/css/main.css?v=deadbeef")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stale_v
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=604800")
+        );
+        let current_url = assets::asset_url("css/main.css");
+        let matched_v = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&current_url)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            matched_v
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        // 4. Broadcast rejects coinbase and already-confirmed transactions with 400.
+        for bad_hex in [&cb1_hex, &confirmed_spend_hex] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/tools/broadcast")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(format!(r#"{{"hex":"{bad_hex}"}}"#)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // 5. Verify-message rejects oversized base64 signature with 400.
+        let big_sig = "A".repeat(256);
+        let sig_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tools/verify-message")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"address":"{alice}","signature":"{big_sig}","message":"hi"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sig_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 6. Decode truncates outputs at MAX_DECODE_OUTPUTS (2,000) and applies tools rate limit.
+        let many_out_tx = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(
+                OutPoint::new(firo::Txid::from_bytes([0x33; 32]), 0),
+                ScriptBuf::new(),
+            )],
+            outputs: (0..2_050)
+                .map(|_| TxOut::new(Amount::from_sat(1_000), ScriptBuf::new()))
+                .collect(),
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let many_out_hex = hex::encode(serialize(&many_out_tx));
+        let dec_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tools/decode")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(r#"{{"hex":"{many_out_hex}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dec_resp.status(), StatusCode::OK);
+        let dec_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(dec_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dec_json["vout_count"].as_u64(), Some(2_050));
+        assert_eq!(dec_json["outputs_truncated"].as_bool(), Some(true));
+        assert_eq!(
+            dec_json["outputs"].as_array().map(Vec::len),
+            Some(api::MAX_DECODE_OUTPUTS)
+        );
+
+        // Burst cap for tools tier is 6; we used 2 (1 verify-message + 1 decode), so 5 more
+        // rapid requests must trigger 429 on the 5th.
+        let mut saw_429 = false;
+        for _ in 0..6 {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/tools/decode")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"hex":"00"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if r.status() == StatusCode::TOO_MANY_REQUESTS {
+                saw_429 = true;
+                break;
+            }
+        }
+        assert!(saw_429, "tools endpoints must enforce dedicated rate limit");
     }
 }

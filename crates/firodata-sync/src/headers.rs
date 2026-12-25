@@ -366,10 +366,62 @@ pub struct HeaderSyncReport {
     pub discovered_peers: Vec<SocketAddr>,
 }
 
+async fn flush_coalesced_headers(
+    store: &Arc<ChainStore>,
+    coalesced: &mut Vec<(u32, HeaderMeta)>,
+    undurable: &mut u32,
+    persisted: &mut (u32, [u8; 32], [u8; 32]),
+    locator_cache: &mut Option<Vec<BlockHash>>,
+    rep: &mut HeaderSyncReport,
+    force_durable: bool,
+) -> Result<()> {
+    if coalesced.is_empty() {
+        if force_durable && *undurable > 0 {
+            let store_bg = Arc::clone(store);
+            tokio::task::spawn_blocking(move || store_bg.flush_durable())
+                .await
+                .map_err(|e| SyncError::Protocol(format!("header flush task failed: {e}")))??;
+            *undurable = 0;
+        }
+        return Ok(());
+    }
+    let added = coalesced.len() as u32;
+    let last_tip = coalesced.last().map(|(h, m)| (*h, m.hash, m.chain_work));
+    let durable = force_durable || undurable.saturating_add(added) >= HEADER_DURABLE_INTERVAL;
+    let mut batch = std::mem::take(coalesced);
+    let store_bg = Arc::clone(store);
+    let returned = tokio::task::spawn_blocking(move || -> Result<Vec<(u32, HeaderMeta)>> {
+        store_bg.put_headers_batch_with_durability(&batch, durable)?;
+        batch.clear();
+        Ok(batch)
+    })
+    .await
+    .map_err(|e| SyncError::Protocol(format!("header persist task failed: {e}")))??;
+    *coalesced = returned;
+
+    if let Some((last_h, last_hash, last_work)) = last_tip {
+        *persisted = (last_h, last_hash, last_work);
+        rep.tip_height = last_h;
+    }
+    rep.headers_added = rep.headers_added.saturating_add(added);
+    *undurable = if durable {
+        0
+    } else {
+        undurable.saturating_add(added)
+    };
+    *locator_cache = None;
+
+    info!(
+        "synced headers to height {} (+{} in batch)",
+        rep.tip_height, added
+    );
+    Ok(())
+}
+
 /// Pulls headers from `peer` via `getheaders` until the peer is caught up, `max_headers`
 /// is reached (when `Some`), or `shutdown` triggers.
 pub async fn sync_headers_from_peer(
-    store: &ChainStore,
+    store: &Arc<ChainStore>,
     peer: &mut PeerConnection,
     pow_verifier: &PowVerifier,
     verify_pow_from: u32,
@@ -405,43 +457,6 @@ pub async fn sync_headers_from_peer(
     let mut next_request_inflight = false;
 
     let pow_cache = pow_verifier.cache_handle();
-
-    let flush_coalesced = |coalesced: &mut Vec<(u32, HeaderMeta)>,
-                           undurable: &mut u32,
-                           persisted: &mut (u32, [u8; 32], [u8; 32]),
-                           locator_cache: &mut Option<Vec<BlockHash>>,
-                           rep: &mut HeaderSyncReport,
-                           force_durable: bool|
-     -> Result<()> {
-        if coalesced.is_empty() {
-            if force_durable && *undurable > 0 {
-                store.flush_durable()?;
-                *undurable = 0;
-            }
-            return Ok(());
-        }
-        let added = coalesced.len() as u32;
-        let durable = force_durable || undurable.saturating_add(added) >= HEADER_DURABLE_INTERVAL;
-        store.put_headers_batch_with_durability(coalesced, durable)?;
-        if let Some((last_h, last_meta)) = coalesced.last() {
-            *persisted = (*last_h, last_meta.hash, last_meta.chain_work);
-            rep.tip_height = *last_h;
-        }
-        rep.headers_added = rep.headers_added.saturating_add(added);
-        *undurable = if durable {
-            0
-        } else {
-            undurable.saturating_add(added)
-        };
-        *locator_cache = None;
-        coalesced.clear();
-
-        info!(
-            "synced headers to height {} (+{} in batch)",
-            rep.tip_height, added
-        );
-        Ok(())
-    };
 
     let loop_res: Result<()> = async {
         loop {
@@ -572,14 +587,16 @@ pub async fn sync_headers_from_peer(
                 } else {
                     // Fork or out-of-tip anchor: flush any buffered canonical headers first so
                     // `store` reflects the complete active chain before fork resolution.
-                    flush_coalesced(
+                    flush_coalesced_headers(
+                        store,
                         &mut coalesced_ready,
                         &mut undurable_headers,
                         &mut persisted_tip,
                         &mut cached_store_locator,
                         &mut report,
                         true,
-                    )?;
+                    )
+                    .await?;
                     let Some(anchor_height) = store.get_header_height_by_hash(&first_prev)? else {
                         return Err(SyncError::Protocol(format!(
                             "received disconnected headers starting from unknown parent {first_prev}"
@@ -700,14 +717,16 @@ pub async fn sync_headers_from_peer(
                     .last()
                     .map_or(persisted_tip.0, |(h, _)| *h);
                 if seg_anchor < current_tip_height {
-                    flush_coalesced(
+                    flush_coalesced_headers(
+                        store,
                         &mut coalesced_ready,
                         &mut undurable_headers,
                         &mut persisted_tip,
                         &mut cached_store_locator,
                         &mut report,
                         true,
-                    )?;
+                    )
+                    .await?;
                     let current_tip_height = persisted_tip.0;
                     if let Some(cp_h) =
                         highest_checkpoint_at_or_below(network, current_tip_height)
@@ -738,12 +757,22 @@ pub async fn sync_headers_from_peer(
                         "switching header chain at fork height {seg_anchor} (old tip={current_tip_height}, new tip={})",
                         ready_to_persist.last().map_or(seg_anchor, |(h, _)| *h)
                     );
-                    store.truncate_headers_above(seg_anchor)?;
                     let added = ready_to_persist.len() as u32;
-                    store.put_headers_batch_with_durability(&ready_to_persist, true)?;
-                    if let Some((last_h, last_meta)) = ready_to_persist.last() {
-                        persisted_tip = (*last_h, last_meta.hash, last_meta.chain_work);
-                        report.tip_height = *last_h;
+                    let last_tip = ready_to_persist
+                        .last()
+                        .map(|(h, m)| (*h, m.hash, m.chain_work));
+                    let store_bg = Arc::clone(store);
+                    let fork_batch = ready_to_persist;
+                    tokio::task::spawn_blocking(move || -> Result<()> {
+                        store_bg.truncate_headers_above(seg_anchor)?;
+                        store_bg.put_headers_batch_with_durability(&fork_batch, true)?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| SyncError::Protocol(format!("header fork task failed: {e}")))??;
+                    if let Some((last_h, last_hash, last_work)) = last_tip {
+                        persisted_tip = (last_h, last_hash, last_work);
+                        report.tip_height = last_h;
                     }
                     report.headers_added = report.headers_added.saturating_add(added);
                     undurable_headers = 0;
@@ -756,14 +785,16 @@ pub async fn sync_headers_from_peer(
                 } else {
                     coalesced_ready.append(&mut ready_to_persist);
                     if coalesced_ready.len() >= HEADER_DB_COALESCE_SIZE {
-                        flush_coalesced(
+                        flush_coalesced_headers(
+                            store,
                             &mut coalesced_ready,
                             &mut undurable_headers,
                             &mut persisted_tip,
                             &mut cached_store_locator,
                             &mut report,
                             false,
-                        )?;
+                        )
+                        .await?;
                     }
                 }
             }
@@ -782,14 +813,16 @@ pub async fn sync_headers_from_peer(
 
     // Always durably persist any verified extension headers (and any prior non-durable header
     // transactions) before returning, while never persisting unanchored pre-checkpoint headers.
-    let flush_res = flush_coalesced(
+    let flush_res = flush_coalesced_headers(
+        store,
         &mut coalesced_ready,
         &mut undurable_headers,
         &mut persisted_tip,
         &mut cached_store_locator,
         &mut report,
         true,
-    );
+    )
+    .await;
     loop_res?;
     flush_res?;
 
@@ -896,7 +929,8 @@ mod tests {
     #[tokio::test]
     async fn header_sync_rejects_fork_below_checkpoint_and_non_progpow_at_progpow_height() {
         let dir = tempdir().unwrap();
-        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
         ensure_genesis_header(&store).unwrap();
 
         let cp1 = MAINNET_CHECKPOINTS[1]; // height 1
@@ -1002,7 +1036,8 @@ mod tests {
     #[tokio::test]
     async fn header_sync_bounds_discovered_peers_and_aborts_on_non_matching_flood() {
         let dir = tempdir().unwrap();
-        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
         ensure_genesis_header(&store).unwrap();
         let pow = PowVerifier::new();
         let (_tx, shutdown) = watch::channel(false);
@@ -1110,7 +1145,8 @@ mod tests {
     #[tokio::test]
     async fn header_sync_rejects_unanchored_pre_checkpoint_headers_and_non_routable_gossip() {
         let dir = tempdir().unwrap();
-        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
         ensure_genesis_header(&store).unwrap();
 
         let cp1 = MAINNET_CHECKPOINTS[1];
@@ -1276,7 +1312,8 @@ mod tests {
         });
 
         {
-            let store = ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap();
+            let store =
+                Arc::new(ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap());
             let pow = PowVerifier::new();
             let (_tx, shutdown) = watch::channel(false);
             let mut peer = PeerConnection::from_stream(

@@ -1,14 +1,14 @@
 //! Shared web server state and formatting/SVG helpers.
 
 use std::fmt::Write as _;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use arc_swap::ArcSwap;
 use axum::body::Bytes;
 use firo::{Network, TxType, Txid};
 use firodata_crawler::NetworkSnapshot;
-use firodata_db::{ChainStore, DailyStats, ScriptKind, SparkNameRecord};
-use firodata_sync::{LiveEvent, Mempool, SyncStatus, TxBroadcaster};
+use firodata_db::{AddrKey, ChainStore, DailyStats, ScriptKind, SparkNameRecord};
+use firodata_sync::{LiveEvent, Mempool, MempoolSnapshot, SyncStatus, TxBroadcaster};
 use tokio::sync::{broadcast, watch};
 
 /// Shared state injected into all Axum route handlers.
@@ -118,21 +118,53 @@ struct CachedMapPayloads {
     api_summary_json: Bytes,
 }
 
-type DailyStatsCache = RwLock<Option<(u64, Arc<[(u32, DailyStats)]>)>>;
+struct CachedMempoolJson {
+    snapshot: Arc<MempoolSnapshot>,
+    bytes: Bytes,
+}
+
+struct CachedApiDocsExamples {
+    indexed_height: Option<u32>,
+    indexed_hash: [u8; 32],
+    network: Network,
+    example_height: String,
+    example_txid: String,
+    example_address: String,
+}
+
+/// Cache slot paired with a per-slot miss coalescing mutex so concurrent readers
+/// on a generation bump do not stampede into duplicate DB scans or JSON encodes.
+struct CoalescedSlot<T> {
+    value: RwLock<Option<T>>,
+    build_lock: Mutex<()>,
+}
+
+impl<T> Default for CoalescedSlot<T> {
+    fn default() -> Self {
+        Self {
+            value: RwLock::new(None),
+            build_lock: Mutex::new(()),
+        }
+    }
+}
+
+type DailyStatsCache = CoalescedSlot<(u64, Arc<[(u32, DailyStats)]>)>;
 
 #[derive(Default)]
 struct WebCachesInner {
-    spark_names_api: RwLock<Option<(u64, u32, Bytes)>>,
-    masternodes_api: RwLock<Option<(u64, Bytes)>>,
-    quorums_api: RwLock<Option<(u64, Bytes)>>,
+    spark_names_api: CoalescedSlot<(u64, u32, Bytes)>,
+    masternodes_api: CoalescedSlot<(u64, Bytes)>,
+    quorums_api: CoalescedSlot<(u64, Bytes)>,
     daily_stats: DailyStatsCache,
-    charts_api: RwLock<Option<(u64, Bytes)>>,
-    spark_names_dir: RwLock<Option<(u64, Arc<[SparkNameCachedRow]>)>>,
-    map_cache: RwLock<Option<CachedMapPayloads>>,
+    charts_api: CoalescedSlot<(u64, Bytes)>,
+    spark_names_dir: CoalescedSlot<(u64, Arc<[SparkNameCachedRow]>)>,
+    map_cache: CoalescedSlot<CachedMapPayloads>,
+    mempool_api: CoalescedSlot<CachedMempoolJson>,
+    api_docs_examples: CoalescedSlot<CachedApiDocsExamples>,
 }
 
 /// Router-scoped response and directory caches invalidated by [`ChainStore::write_generation`]
-/// and `Arc::ptr_eq` on immutable [`NetworkSnapshot`] instances.
+/// and `Arc::ptr_eq` on immutable [`NetworkSnapshot`] / [`MempoolSnapshot`] instances.
 #[derive(Clone, Default)]
 pub struct WebCaches(Arc<WebCachesInner>);
 
@@ -140,21 +172,43 @@ impl WebCaches {
     /// Returns cached `/api/v1/spark/names` JSON bytes for `(store.write_generation(), tip_height)`.
     pub fn spark_names_api_json(&self, store: &ChainStore, tip_height: u32) -> Bytes {
         let gen_before = store.write_generation();
-        if let Ok(guard) = self.0.spark_names_api.read()
+        if let Ok(guard) = self.0.spark_names_api.value.read()
             && let Some((cached_gen, cached_tip, ref bytes)) = *guard
             && cached_gen == gen_before
             && cached_tip == tip_height
         {
             return bytes.clone();
         }
-        let mut list = store.list_spark_names(10_000).unwrap_or_default();
-        for rec in &mut list {
-            rec.active = rec.active && rec.expires_height >= tip_height;
+        let _build = self
+            .0
+            .spark_names_api
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.spark_names_api.value.read()
+            && let Some((cached_gen, cached_tip, ref bytes)) = *guard
+            && cached_gen == gen_before
+            && cached_tip == tip_height
+        {
+            return bytes.clone();
         }
-        list.sort_unstable_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
-        let bytes = Bytes::from(serde_json::to_vec(&list).unwrap_or_else(|_| b"[]".to_vec()));
+        let dir = self.spark_names_dir(store);
+        let mut active = Vec::with_capacity(dir.len());
+        let mut inactive = Vec::new();
+        for entry in dir.iter() {
+            let mut rec = entry.record.clone();
+            rec.active = firodata_db::is_spark_name_active(&rec, tip_height);
+            if rec.active {
+                active.push(rec);
+            } else {
+                inactive.push(rec);
+            }
+        }
+        active.extend(inactive);
+        let bytes = Bytes::from(serde_json::to_vec(&active).unwrap_or_else(|_| b"[]".to_vec()));
         if store.write_generation() == gen_before
-            && let Ok(mut guard) = self.0.spark_names_api.write()
+            && let Ok(mut guard) = self.0.spark_names_api.value.write()
         {
             *guard = Some((gen_before, tip_height, bytes.clone()));
         }
@@ -164,7 +218,20 @@ impl WebCaches {
     /// Returns cached `/api/v1/masternodes` JSON bytes for `store.write_generation()`.
     pub fn masternodes_api_json(&self, store: &ChainStore) -> Bytes {
         let gen_before = store.write_generation();
-        if let Ok(guard) = self.0.masternodes_api.read()
+        if let Ok(guard) = self.0.masternodes_api.value.read()
+            && let Some((cached_gen, ref bytes)) = *guard
+            && cached_gen == gen_before
+        {
+            return bytes.clone();
+        }
+        let _build = self
+            .0
+            .masternodes_api
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.masternodes_api.value.read()
             && let Some((cached_gen, ref bytes)) = *guard
             && cached_gen == gen_before
         {
@@ -173,7 +240,7 @@ impl WebCaches {
         let list = store.list_masternodes(10_000).unwrap_or_default();
         let bytes = Bytes::from(serde_json::to_vec(&list).unwrap_or_else(|_| b"[]".to_vec()));
         if store.write_generation() == gen_before
-            && let Ok(mut guard) = self.0.masternodes_api.write()
+            && let Ok(mut guard) = self.0.masternodes_api.value.write()
         {
             *guard = Some((gen_before, bytes.clone()));
         }
@@ -183,7 +250,20 @@ impl WebCaches {
     /// Returns cached `/api/v1/quorums` JSON bytes for `store.write_generation()`.
     pub fn quorums_api_json(&self, store: &ChainStore) -> Bytes {
         let gen_before = store.write_generation();
-        if let Ok(guard) = self.0.quorums_api.read()
+        if let Ok(guard) = self.0.quorums_api.value.read()
+            && let Some((cached_gen, ref bytes)) = *guard
+            && cached_gen == gen_before
+        {
+            return bytes.clone();
+        }
+        let _build = self
+            .0
+            .quorums_api
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.quorums_api.value.read()
             && let Some((cached_gen, ref bytes)) = *guard
             && cached_gen == gen_before
         {
@@ -192,7 +272,7 @@ impl WebCaches {
         let list = store.cached_quorums().unwrap_or_else(|_| Arc::from([]));
         let bytes = Bytes::from(serde_json::to_vec(&*list).unwrap_or_else(|_| b"[]".to_vec()));
         if store.write_generation() == gen_before
-            && let Ok(mut guard) = self.0.quorums_api.write()
+            && let Ok(mut guard) = self.0.quorums_api.value.write()
         {
             *guard = Some((gen_before, bytes.clone()));
         }
@@ -202,7 +282,20 @@ impl WebCaches {
     /// Returns cached daily chart rows for `store.write_generation()`.
     pub fn daily_stats(&self, store: &ChainStore) -> Arc<[(u32, DailyStats)]> {
         let gen_before = store.write_generation();
-        if let Ok(guard) = self.0.daily_stats.read()
+        if let Ok(guard) = self.0.daily_stats.value.read()
+            && let Some((cached_gen, ref rows)) = *guard
+            && cached_gen == gen_before
+        {
+            return Arc::clone(rows);
+        }
+        let _build = self
+            .0
+            .daily_stats
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.daily_stats.value.read()
             && let Some((cached_gen, ref rows)) = *guard
             && cached_gen == gen_before
         {
@@ -211,7 +304,7 @@ impl WebCaches {
         let rows: Arc<[(u32, DailyStats)]> =
             Arc::from(store.list_daily_stats().unwrap_or_default());
         if store.write_generation() == gen_before
-            && let Ok(mut guard) = self.0.daily_stats.write()
+            && let Ok(mut guard) = self.0.daily_stats.value.write()
         {
             *guard = Some((gen_before, Arc::clone(&rows)));
         }
@@ -221,7 +314,20 @@ impl WebCaches {
     /// Returns cached `/api/v1/charts` JSON bytes for `store.write_generation()`.
     pub fn charts_api_json(&self, store: &ChainStore) -> Bytes {
         let gen_before = store.write_generation();
-        if let Ok(guard) = self.0.charts_api.read()
+        if let Ok(guard) = self.0.charts_api.value.read()
+            && let Some((cached_gen, ref bytes)) = *guard
+            && cached_gen == gen_before
+        {
+            return bytes.clone();
+        }
+        let _build = self
+            .0
+            .charts_api
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.charts_api.value.read()
             && let Some((cached_gen, ref bytes)) = *guard
             && cached_gen == gen_before
         {
@@ -230,24 +336,38 @@ impl WebCaches {
         let daily = self.daily_stats(store);
         let bytes = Bytes::from(serde_json::to_vec(&*daily).unwrap_or_else(|_| b"[]".to_vec()));
         if store.write_generation() == gen_before
-            && let Ok(mut guard) = self.0.charts_api.write()
+            && let Ok(mut guard) = self.0.charts_api.value.write()
         {
             *guard = Some((gen_before, bytes.clone()));
         }
         bytes
     }
 
-    /// Returns the cached Spark Names directory for `/names`, precomputing txid hex strings
-    /// and letter buckets once per [`ChainStore::write_generation`].
+    /// Returns the cached Spark Names directory for `/names`, pre-sorted by `name` ascending
+    /// and precomputing txid hex strings and letter buckets once per [`ChainStore::write_generation`].
     pub fn spark_names_dir(&self, store: &ChainStore) -> Arc<[SparkNameCachedRow]> {
         let gen_before = store.write_generation();
-        if let Ok(guard) = self.0.spark_names_dir.read()
+        if let Ok(guard) = self.0.spark_names_dir.value.read()
             && let Some((cached_gen, ref rows)) = *guard
             && cached_gen == gen_before
         {
             return Arc::clone(rows);
         }
-        let all = store.list_spark_names(10_000).unwrap_or_default();
+        let _build = self
+            .0
+            .spark_names_dir
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.spark_names_dir.value.read()
+            && let Some((cached_gen, ref rows)) = *guard
+            && cached_gen == gen_before
+        {
+            return Arc::clone(rows);
+        }
+        let mut all = store.list_spark_names(10_000).unwrap_or_default();
+        all.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         let rows: Arc<[SparkNameCachedRow]> = all
             .into_iter()
             .map(|record| {
@@ -268,30 +388,50 @@ impl WebCaches {
             })
             .collect();
         if store.write_generation() == gen_before
-            && let Ok(mut guard) = self.0.spark_names_dir.write()
+            && let Ok(mut guard) = self.0.spark_names_dir.value.write()
         {
             *guard = Some((gen_before, Arc::clone(&rows)));
         }
         rows
     }
 
-    fn map_payloads(&self, snap: &Arc<NetworkSnapshot>) -> (Arc<str>, Bytes, Bytes) {
-        if let Ok(guard) = self.0.map_cache.read()
-            && let Some(ref entry) = *guard
-            && Arc::ptr_eq(&entry.snapshot, snap)
-        {
-            return (
+    /// Fast-path lookup for cached map JSON payloads matching `snap` by pointer identity.
+    pub fn try_map_payloads_cached(
+        &self,
+        snap: &Arc<NetworkSnapshot>,
+    ) -> Option<(Arc<str>, Bytes, Bytes)> {
+        let guard = self.0.map_cache.value.read().ok()?;
+        let entry = guard.as_ref()?;
+        if Arc::ptr_eq(&entry.snapshot, snap) {
+            Some((
                 Arc::clone(&entry.nodes_html_json),
                 entry.api_nodes_json.clone(),
                 entry.api_summary_json.clone(),
-            );
+            ))
+        } else {
+            None
         }
-        let nodes_html_json: Arc<str> = Arc::from(json_for_html_script_single_pass(&snap.nodes));
-        let api_nodes_json =
-            Bytes::from(serde_json::to_vec(&snap.nodes).unwrap_or_else(|_| b"[]".to_vec()));
+    }
+
+    fn map_payloads(&self, snap: &Arc<NetworkSnapshot>) -> (Arc<str>, Bytes, Bytes) {
+        if let Some(hit) = self.try_map_payloads_cached(snap) {
+            return hit;
+        }
+        let _build = self
+            .0
+            .map_cache
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = self.try_map_payloads_cached(snap) {
+            return hit;
+        }
+        let raw_nodes = serde_json::to_string(&snap.nodes).unwrap_or_else(|_| "[]".to_string());
+        let api_nodes_json = Bytes::copy_from_slice(raw_nodes.as_bytes());
+        let nodes_html_json: Arc<str> = Arc::from(escape_json_for_html_script(raw_nodes));
         let api_summary_json =
             Bytes::from(serde_json::to_vec(&snap.summary).unwrap_or_else(|_| b"{}".to_vec()));
-        if let Ok(mut guard) = self.0.map_cache.write() {
+        if let Ok(mut guard) = self.0.map_cache.value.write() {
             *guard = Some(CachedMapPayloads {
                 snapshot: Arc::clone(snap),
                 nodes_html_json: Arc::clone(&nodes_html_json),
@@ -316,6 +456,117 @@ impl WebCaches {
     pub fn map_summary_api_json(&self, snap: &Arc<NetworkSnapshot>) -> Bytes {
         self.map_payloads(snap).2
     }
+
+    /// Fast-path lookup for cached `/api/v1/mempool` JSON matching `snap` by pointer identity.
+    pub fn try_mempool_api_json_cached(&self, snap: &Arc<MempoolSnapshot>) -> Option<Bytes> {
+        let guard = self.0.mempool_api.value.read().ok()?;
+        let entry = guard.as_ref()?;
+        if Arc::ptr_eq(&entry.snapshot, snap) {
+            Some(entry.bytes.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Returns cached `/api/v1/mempool` JSON bytes, keyed by `Arc::ptr_eq(snap)`.
+    pub fn mempool_api_json(&self, snap: &Arc<MempoolSnapshot>) -> Bytes {
+        if let Some(hit) = self.try_mempool_api_json_cached(snap) {
+            return hit;
+        }
+        let _build = self
+            .0
+            .mempool_api
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = self.try_mempool_api_json_cached(snap) {
+            return hit;
+        }
+        let bytes = Bytes::from(serde_json::to_vec(&**snap).unwrap_or_else(|_| b"{}".to_vec()));
+        if let Ok(mut guard) = self.0.mempool_api.value.write() {
+            *guard = Some(CachedMempoolJson {
+                snapshot: Arc::clone(snap),
+                bytes: bytes.clone(),
+            });
+        }
+        bytes
+    }
+
+    /// Returns cached `(example_height, example_txid, example_address)` for `/api`, keyed by
+    /// the current indexed tip `(height, hash)`.
+    pub fn api_docs_examples(
+        &self,
+        store: &ChainStore,
+        network: Network,
+    ) -> (String, String, String) {
+        let summary = store.chain_summary().unwrap_or_default();
+        if let Ok(guard) = self.0.api_docs_examples.value.read()
+            && let Some(ref entry) = *guard
+            && entry.indexed_height == summary.indexed_height
+            && entry.indexed_hash == summary.indexed_hash
+            && entry.network == network
+        {
+            return (
+                entry.example_height.clone(),
+                entry.example_txid.clone(),
+                entry.example_address.clone(),
+            );
+        }
+        let _build = self
+            .0
+            .api_docs_examples
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let summary = store.chain_summary().unwrap_or_default();
+        if let Ok(guard) = self.0.api_docs_examples.value.read()
+            && let Some(ref entry) = *guard
+            && entry.indexed_height == summary.indexed_height
+            && entry.indexed_hash == summary.indexed_hash
+            && entry.network == network
+        {
+            return (
+                entry.example_height.clone(),
+                entry.example_txid.clone(),
+                entry.example_address.clone(),
+            );
+        }
+
+        let example_height = summary
+            .indexed_height
+            .map_or_else(|| "best".to_string(), |h| h.to_string());
+        let mut example_txid = String::new();
+        let mut example_address = String::new();
+        if let Some(h) = summary.indexed_height
+            && let Ok(Some(block)) = store.read_block(h)
+            && let Some(tx) = block.transactions.first()
+        {
+            example_txid = tx.txid().to_string();
+            for out in &tx.outputs {
+                if let Some(addr) = AddrKey::from_script(&out.script_pubkey, network)
+                    .and_then(|k| k.to_address(network))
+                {
+                    example_address = addr.to_string();
+                    break;
+                }
+            }
+        }
+        let after = store.chain_summary().unwrap_or_default();
+        if after.indexed_height == summary.indexed_height
+            && after.indexed_hash == summary.indexed_hash
+            && let Ok(mut guard) = self.0.api_docs_examples.value.write()
+        {
+            *guard = Some(CachedApiDocsExamples {
+                indexed_height: summary.indexed_height,
+                indexed_hash: summary.indexed_hash,
+                network,
+                example_height: example_height.clone(),
+                example_txid: example_txid.clone(),
+                example_address: example_address.clone(),
+            });
+        }
+        (example_height, example_txid, example_address)
+    }
 }
 
 /// Allocation-free ASCII case-insensitive substring check (`needle_lower_ascii` must be lowercase).
@@ -331,10 +582,9 @@ pub fn contains_ascii_ci(haystack: &str, needle_lower_ascii: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-/// Serializes `val` as JSON safe for embedding inside an HTML `<script type="application/json">`
-/// tag in a single pass, avoiding intermediate allocation passes when no escaping is needed.
-pub fn json_for_html_script_single_pass<T: serde::Serialize>(val: &T) -> String {
-    let raw = serde_json::to_string(val).unwrap_or_else(|_| "[]".into());
+/// Escapes already-serialized JSON so it is safe to embed inside an HTML
+/// `<script type="application/json">` tag without an extra serialization pass.
+pub fn escape_json_for_html_script(raw: String) -> String {
     if !raw.bytes().any(|b| matches!(b, b'&' | b'<' | b'>' | 0xe2)) {
         return raw;
     }
@@ -350,6 +600,13 @@ pub fn json_for_html_script_single_pass<T: serde::Serialize>(val: &T) -> String 
         }
     }
     out
+}
+
+/// Serializes `val` as JSON safe for embedding inside an HTML `<script type="application/json">`
+/// tag in a single pass, avoiding intermediate allocation passes when no escaping is needed.
+pub fn json_for_html_script_single_pass<T: serde::Serialize>(val: &T) -> String {
+    let raw = serde_json::to_string(val).unwrap_or_else(|_| "[]".into());
+    escape_json_for_html_script(raw)
 }
 
 /// Formats satoshis as a clean FIRO decimal string (e.g. `12,345.67890000`).
@@ -373,6 +630,16 @@ pub fn fmt_firo_signed(delta: i64) -> String {
     } else {
         format!("-{}", fmt_firo(delta.unsigned_abs()))
     }
+}
+
+/// Formats a signed satoshi delta as a plain decimal FIRO string without thousands
+/// separators, safe for unquoted CSV numeric columns (e.g. `+1234.50000000` / `-0.50000000`).
+pub fn fmt_firo_signed_plain(delta: i64) -> String {
+    let sign = if delta >= 0 { '+' } else { '-' };
+    let sat = delta.unsigned_abs();
+    let whole = sat / 100_000_000;
+    let frac = sat % 100_000_000;
+    format!("{sign}{whole}.{frac:08}")
 }
 
 /// Inserts ASCII comma thousands separators into an unsigned decimal digit string.
