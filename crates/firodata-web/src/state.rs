@@ -93,7 +93,7 @@ impl AppState {
                 "https://data.firo.one{}",
                 crate::assets::asset_url("images/og-card.png")
             ),
-            version: env!("CARGO_PKG_VERSION"),
+            version: env!("APP_BUILD_VERSION"),
         }
     }
 }
