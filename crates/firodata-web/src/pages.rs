@@ -28,6 +28,13 @@ use crate::state::{
     json_for_html_script_single_pass, script_kind_label, short_hash, tx_type_label,
 };
 
+async fn run_blocking(f: impl FnOnce() -> Response + Send + 'static) -> Response {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(resp) => resp,
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "worker task failed").into_response(),
+    }
+}
+
 #[allow(clippy::inline_always, clippy::unused_self, clippy::unnecessary_wraps)]
 mod filters {
     use askama::{Result, Values};
@@ -174,6 +181,10 @@ struct DashboardTemplate {
 }
 
 pub async fn dashboard(State(state): State<AppState>) -> Response {
+    run_blocking(move || dashboard_blocking(&state)).await
+}
+
+fn dashboard_blocking(state: &AppState) -> Response {
     let summary = state.store.chain_summary().unwrap_or_default();
     let tip = summary.indexed_height;
 
@@ -259,6 +270,10 @@ struct BlocksTemplate {
 }
 
 pub async fn blocks_list(State(state): State<AppState>, Query(q): Query<BlocksQuery>) -> Response {
+    run_blocking(move || blocks_list_blocking(&state, &q)).await
+}
+
+fn blocks_list_blocking(state: &AppState, q: &BlocksQuery) -> Response {
     const PAGE: u32 = 30;
     let tip = state
         .store
@@ -348,6 +363,10 @@ struct BlockDetailTemplate {
 }
 
 pub async fn block_detail(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    run_blocking(move || block_detail_blocking(&state, &id)).await
+}
+
+fn block_detail_blocking(state: &AppState, id: &str) -> Response {
     let meta = if let Ok(h) = id.parse::<u32>() {
         state.store.get_block_meta(h).ok().flatten()
     } else if let Ok(hash) = id.parse::<BlockHash>() {
@@ -358,14 +377,14 @@ pub async fn block_detail(State(state): State<AppState>, Path(id): Path<String>)
 
     let Some(meta) = meta else {
         return not_found(
-            &state,
+            state,
             "Block Not Found",
             format!("No indexed block matches {id:?}."),
         );
     };
     let Ok(Some(block)) = state.store.read_block(meta.height) else {
         return not_found(
-            &state,
+            state,
             "Block Blob Missing",
             format!("Block #{} raw bytes unavailable.", meta.height),
         );
@@ -516,9 +535,13 @@ struct TxDetailTemplate {
 }
 
 pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<String>) -> Response {
+    run_blocking(move || tx_detail_blocking(&state, &txid_str)).await
+}
+
+fn tx_detail_blocking(state: &AppState, txid_str: &str) -> Response {
     let Ok(txid) = txid_str.parse::<Txid>() else {
         return not_found(
-            &state,
+            state,
             "Invalid Txid",
             format!("{txid_str:?} is not a valid 64-char hex txid."),
         );
@@ -545,7 +568,7 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
             )
         } else {
             return not_found(
-                &state,
+                state,
                 "Transaction Not Found",
                 format!("Transaction {txid} was not found in the index or mempool."),
             );
@@ -781,9 +804,13 @@ pub async fn address_page(
     Path(addr_str): Path<String>,
     Query(q): Query<AddrQuery>,
 ) -> Response {
-    let Ok(addr) = TransparentAddress::parse_for_network(&addr_str, state.network) else {
+    run_blocking(move || address_page_blocking(&state, &addr_str, &q)).await
+}
+
+fn address_page_blocking(state: &AppState, addr_str: &str, q: &AddrQuery) -> Response {
+    let Ok(addr) = TransparentAddress::parse_for_network(addr_str, state.network) else {
         return not_found(
-            &state,
+            state,
             "Invalid Firo Address",
             format!(
                 "{addr_str:?} is not a valid transparent or Exchange address for {}.",
@@ -842,7 +869,7 @@ pub async fn address_page(
     };
 
     let tmpl = AddressTemplate {
-        chrome: state.chrome(format!("Address {}", short_hash(&addr_str)), "blocks"),
+        chrome: state.chrome(format!("Address {}", short_hash(addr_str)), "blocks"),
         address: addr.to_string(),
         kind_label,
         is_exchange,
@@ -1086,6 +1113,10 @@ pub async fn spark_names_page(
     Extension(caches): Extension<WebCaches>,
     Query(q): Query<NamesQuery>,
 ) -> Response {
+    run_blocking(move || spark_names_page_blocking(&state, &caches, q)).await
+}
+
+fn spark_names_page_blocking(state: &AppState, caches: &WebCaches, q: NamesQuery) -> Response {
     const PER_PAGE: usize = 50;
     let tip_height = state.sync_status.load().indexed_height;
     let filter_q = q.q.unwrap_or_default().trim().to_string();
@@ -1217,6 +1248,10 @@ struct MasternodesTemplate {
 }
 
 pub async fn masternodes_page(State(state): State<AppState>) -> Response {
+    run_blocking(move || masternodes_page_blocking(&state)).await
+}
+
+fn masternodes_page_blocking(state: &AppState) -> Response {
     let summary = state.store.chain_summary().unwrap_or_default();
     let quorums = state
         .store
@@ -1469,8 +1504,16 @@ struct ChartsTemplate {
 }
 
 #[allow(clippy::cast_precision_loss)]
-pub async fn charts_page(State(state): State<AppState>) -> Response {
-    let daily = state.store.list_daily_stats().unwrap_or_default();
+pub async fn charts_page(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
+    run_blocking(move || charts_page_blocking(&state, &caches)).await
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn charts_page_blocking(state: &AppState, caches: &WebCaches) -> Response {
+    let daily = caches.daily_stats(&state.store);
     let day_count = daily.len();
     let mut charts = Vec::new();
 
@@ -1551,6 +1594,10 @@ struct ApiDocsTemplate {
 }
 
 pub async fn api_docs_page(State(state): State<AppState>) -> Response {
+    run_blocking(move || api_docs_page_blocking(&state)).await
+}
+
+fn api_docs_page_blocking(state: &AppState) -> Response {
     let tip_height = state
         .store
         .chain_summary()
@@ -1590,6 +1637,10 @@ pub struct SearchQuery {
 }
 
 pub async fn search(State(state): State<AppState>, Query(query): Query<SearchQuery>) -> Response {
+    run_blocking(move || search_blocking(&state, query)).await
+}
+
+fn search_blocking(state: &AppState, query: SearchQuery) -> Response {
     let q = query.q.unwrap_or_default().trim().to_string();
     if q.is_empty() {
         return Redirect::to("/").into_response();
@@ -1636,7 +1687,7 @@ pub async fn search(State(state): State<AppState>, Query(query): Query<SearchQue
     }
 
     not_found(
-        &state,
+        state,
         "No Match Found",
         format!(
             "Could not find a block, transaction, address, Spark name, or node matching {q:?}."
@@ -1669,6 +1720,7 @@ mod tests {
             header_height: "1,234,567".to_string(),
             peer_count: 1_234,
             css_url: "/public/css/main.css".to_string(),
+            theme_js_url: "/public/js/theme.js".to_string(),
             js_url: "/public/js/app.js".to_string(),
             map_js_url: "/public/js/worldmap.js".to_string(),
             logo_url: "/public/images/firo.svg".to_string(),

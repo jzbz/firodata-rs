@@ -816,7 +816,13 @@ async fn run_live_peer_worker(
                             }
                         }
                         NetworkMessage::Tx(tx) | NetworkMessage::DandelionTx(tx) => {
-                            if let Some(summary) = mempool.insert_tx(tx, &store) {
+                            let mempool_bg = Arc::clone(&mempool);
+                            let store_bg = Arc::clone(&store);
+                            if let Ok(Some(summary)) = tokio::task::spawn_blocking(move || {
+                                mempool_bg.insert_tx(tx, &store_bg)
+                            })
+                            .await
+                            {
                                 let _ = events_tx.send(LiveEvent::MempoolTx(summary));
                             }
                         }
@@ -926,7 +932,9 @@ async fn run_live_peer_worker(
                         NetworkMessage::Reject(r) => {
                             warn!(
                                 "live peer {addr} sent reject for {} ({}): {}",
-                                r.message, r.code, r.reason
+                                firodata_db::sanitize_peer_str(&r.message, 32),
+                                r.code,
+                                firodata_db::sanitize_peer_str(&r.reason, 128)
                             );
                         }
                         _ => {}

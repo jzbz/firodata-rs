@@ -125,22 +125,25 @@ impl GeoLocator {
             return results;
         }
 
-        // Check `crawler.redb` cache first.
+        // Check `crawler.redb` cache in a single batched read transaction.
+        let valid_ips: Vec<&str> = ips
+            .iter()
+            .map(String::as_str)
+            .filter(|s| s.parse::<IpAddr>().is_ok())
+            .collect();
+        let mut cached = store.get_geo_batch(&valid_ips).unwrap_or_default();
         let mut missing: Vec<String> = Vec::new();
-        for ip_str in ips {
-            if ip_str.parse::<IpAddr>().is_err() {
-                continue;
-            }
-            match store.get_geo(ip_str) {
-                Ok(Some(rec)) if now.saturating_sub(rec.fetched_at) < self.cache_ttl_secs => {
-                    results.insert(ip_str.clone(), rec);
+        for ip_str in valid_ips {
+            match cached.remove(ip_str) {
+                Some(rec) if now.saturating_sub(rec.fetched_at) < self.cache_ttl_secs => {
+                    results.insert(ip_str.to_owned(), rec);
                 }
-                Ok(Some(stale)) => {
-                    results.insert(ip_str.clone(), stale);
-                    missing.push(ip_str.clone());
+                Some(stale) => {
+                    results.insert(ip_str.to_owned(), stale);
+                    missing.push(ip_str.to_owned());
                 }
-                Ok(None) | Err(_) => {
-                    missing.push(ip_str.clone());
+                None => {
+                    missing.push(ip_str.to_owned());
                 }
             }
         }

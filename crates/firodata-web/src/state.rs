@@ -7,7 +7,7 @@ use arc_swap::ArcSwap;
 use axum::body::Bytes;
 use firo::{Network, TxType, Txid};
 use firodata_crawler::NetworkSnapshot;
-use firodata_db::{ChainStore, ScriptKind, SparkNameRecord};
+use firodata_db::{ChainStore, DailyStats, ScriptKind, SparkNameRecord};
 use firodata_sync::{LiveEvent, Mempool, SyncStatus, TxBroadcaster};
 use tokio::sync::{broadcast, watch};
 
@@ -51,6 +51,8 @@ pub struct Chrome {
     pub peer_count: usize,
     /// Versioned CSS URL.
     pub css_url: String,
+    /// Versioned theme bootstrap JS URL (loaded synchronously in `<head>`).
+    pub theme_js_url: String,
     /// Versioned JS URL.
     pub js_url: String,
     /// Versioned worldmap JS URL.
@@ -83,6 +85,7 @@ impl AppState {
             header_height: fmt_int(u64::from(sync.header_height)),
             peer_count: net.summary.total_reachable,
             css_url: crate::assets::asset_url("css/main.css"),
+            theme_js_url: crate::assets::asset_url("js/theme.js"),
             js_url: crate::assets::asset_url("js/app.js"),
             map_js_url: crate::assets::asset_url("js/worldmap.js"),
             logo_url: crate::assets::asset_url("images/firo.svg"),
@@ -115,11 +118,14 @@ struct CachedMapPayloads {
     api_summary_json: Bytes,
 }
 
+type DailyStatsCache = RwLock<Option<(u64, Arc<[(u32, DailyStats)]>)>>;
+
 #[derive(Default)]
 struct WebCachesInner {
     spark_names_api: RwLock<Option<(u64, u32, Bytes)>>,
     masternodes_api: RwLock<Option<(u64, Bytes)>>,
     quorums_api: RwLock<Option<(u64, Bytes)>>,
+    daily_stats: DailyStatsCache,
     charts_api: RwLock<Option<(u64, Bytes)>>,
     spark_names_dir: RwLock<Option<(u64, Arc<[SparkNameCachedRow]>)>>,
     map_cache: RwLock<Option<CachedMapPayloads>>,
@@ -193,6 +199,25 @@ impl WebCaches {
         bytes
     }
 
+    /// Returns cached daily chart rows for `store.write_generation()`.
+    pub fn daily_stats(&self, store: &ChainStore) -> Arc<[(u32, DailyStats)]> {
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.daily_stats.read()
+            && let Some((cached_gen, ref rows)) = *guard
+            && cached_gen == gen_before
+        {
+            return Arc::clone(rows);
+        }
+        let rows: Arc<[(u32, DailyStats)]> =
+            Arc::from(store.list_daily_stats().unwrap_or_default());
+        if store.write_generation() == gen_before
+            && let Ok(mut guard) = self.0.daily_stats.write()
+        {
+            *guard = Some((gen_before, Arc::clone(&rows)));
+        }
+        rows
+    }
+
     /// Returns cached `/api/v1/charts` JSON bytes for `store.write_generation()`.
     pub fn charts_api_json(&self, store: &ChainStore) -> Bytes {
         let gen_before = store.write_generation();
@@ -202,8 +227,8 @@ impl WebCaches {
         {
             return bytes.clone();
         }
-        let daily = store.list_daily_stats().unwrap_or_default();
-        let bytes = Bytes::from(serde_json::to_vec(&daily).unwrap_or_else(|_| b"[]".to_vec()));
+        let daily = self.daily_stats(store);
+        let bytes = Bytes::from(serde_json::to_vec(&*daily).unwrap_or_else(|_| b"[]".to_vec()));
         if store.write_generation() == gen_before
             && let Ok(mut guard) = self.0.charts_api.write()
         {

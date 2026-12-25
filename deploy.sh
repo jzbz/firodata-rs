@@ -142,6 +142,12 @@ validate_option_syntax() {
   if [[ -n "$DOMAIN" && ! "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
     die "invalid domain name: ${DOMAIN}"
   fi
+  if [[ ! "$REPO_URL" =~ ^https://[^[:space:]]+$ ]]; then
+    die "invalid --repo URL '${REPO_URL}' (expected https:// URL without whitespace)"
+  fi
+  if [[ -z "$BRANCH" || "$BRANCH" == -* || "$BRANCH" == *".."* || ! "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+    die "invalid --branch '${BRANCH}'"
+  fi
   case "$NETWORK" in
     main|test|dev|regtest) ;;
     *) die "invalid --network '${NETWORK}' (expected main, test, dev, or regtest)" ;;
@@ -386,13 +392,13 @@ ok "Rust ready ($(${CARGO_HOME}/bin/rustc --version))"
 
 log "Syncing source repository (${REPO_URL} @ ${BRANCH})"
 if [[ -d "${SRC_DIR}/.git" ]]; then
-  git -C "$SRC_DIR" remote set-url origin "$REPO_URL"
-  git -C "$SRC_DIR" fetch --depth 1 origin "$BRANCH"
+  git -C "$SRC_DIR" remote set-url origin -- "$REPO_URL"
+  git -C "$SRC_DIR" fetch --depth 1 origin -- "$BRANCH"
   git -C "$SRC_DIR" checkout -B "$BRANCH" FETCH_HEAD
   git -C "$SRC_DIR" reset --hard FETCH_HEAD
 else
   rm -rf "$SRC_DIR"
-  git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$SRC_DIR"
+  git clone --depth 1 --branch "$BRANCH" -- "$REPO_URL" "$SRC_DIR"
 fi
 REV="$(git -C "$SRC_DIR" rev-parse --short HEAD)"
 ok "source at ${REV}"

@@ -509,23 +509,27 @@ pub async fn sync_headers_from_peer(
                                 peer.send(&NetworkMessage::Pong(n)).await?;
                             }
                             NetworkMessage::Addr(addrs) => {
+                                let expected_port = store.network().default_p2p_port();
                                 for a in addrs {
                                     if report.discovered_peers.len() >= MAX_DISCOVERED_PEERS {
                                         break;
                                     }
                                     let sock = a.addr.addr.to_socket_addr();
-                                    if sock.port() > 0 && firodata_db::is_routable_ip(sock.ip()) {
+                                    if sock.port() == expected_port
+                                        && firodata_db::is_routable_ip(sock.ip())
+                                    {
                                         report.discovered_peers.push(sock);
                                     }
                                 }
                             }
                             NetworkMessage::AddrV2(addrs) => {
+                                let expected_port = store.network().default_p2p_port();
                                 for a in addrs {
                                     if report.discovered_peers.len() >= MAX_DISCOVERED_PEERS {
                                         break;
                                     }
                                     if let Some(sock) = a.addr.to_socket_addr(a.port)
-                                        && sock.port() > 0
+                                        && sock.port() == expected_port
                                         && firodata_db::is_routable_ip(sock.ip())
                                     {
                                         report.discovered_peers.push(sock);
@@ -1012,7 +1016,7 @@ mod tests {
                 PeerConnection::from_stream(sock, Network::Mainnet, Duration::from_secs(5));
             while let Ok(msg) = server.recv().await {
                 if matches!(msg, NetworkMessage::GetHeaders(_)) {
-                    let addrs: Vec<TimestampedNetAddr> = (0u16..500)
+                    let mut addrs: Vec<TimestampedNetAddr> = (0u16..500)
                         .map(|i| TimestampedNetAddr {
                             timestamp: 1_750_000_000,
                             addr: NetAddr::from_socket_addr(
@@ -1029,6 +1033,17 @@ mod tests {
                             ),
                         })
                         .collect();
+                    // Non-default port on a public IP must be filtered out before capping.
+                    addrs.insert(
+                        0,
+                        TimestampedNetAddr {
+                            timestamp: 1_750_000_000,
+                            addr: NetAddr::from_socket_addr(
+                                ServiceFlags::NETWORK,
+                                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(95, 179, 153, 189)), 80),
+                            ),
+                        },
+                    );
                     let _ = server.send(&NetworkMessage::Addr(addrs)).await;
                     let _ = server
                         .send(&NetworkMessage::Headers(HeadersMessage {
@@ -1051,6 +1066,10 @@ mod tests {
             report.discovered_peers.len() <= 256,
             "discovered_peers must be capped at 256, got {}",
             report.discovered_peers.len()
+        );
+        assert!(
+            report.discovered_peers.iter().all(|sa| sa.port() == 8168),
+            "gossiped non-default ports must be rejected"
         );
 
         // Peer 2: responds to `GetHeaders` with continuous `Ping` frames and never sends `Headers`.

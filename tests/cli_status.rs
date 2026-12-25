@@ -59,6 +59,8 @@ fn status_subcommand_does_not_create_databases_on_missing_or_sync_only_dir() {
         store.connect_blocks_batch(&[(0, &genesis)]).unwrap();
     }
     assert!(!sync_only.join("crawler.redb").exists());
+    let orphan_seg = sync_only.join("blocks").join("blk00001.dat");
+    fs::write(&orphan_seg, b"orphan-segment-must-stay-untouched").unwrap();
 
     let out_sync = Command::new(bin)
         .args([
@@ -78,6 +80,10 @@ fn status_subcommand_does_not_create_databases_on_missing_or_sync_only_dir() {
     assert!(
         !sync_only.join("crawler.redb").exists(),
         "status must not create crawler.redb when absent"
+    );
+    assert!(
+        orphan_seg.exists(),
+        "read-only status must not truncate or remove orphan block segments"
     );
 }
 

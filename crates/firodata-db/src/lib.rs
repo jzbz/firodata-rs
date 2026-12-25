@@ -106,16 +106,38 @@ fn is_routable_v6(ip: Ipv6Addr) -> bool {
         return false;
     }
     let seg = ip.segments();
-    // Unique local (fc00::/7)
-    if (seg[0] & 0xfe00) == 0xfc00 {
+    // Unique local (fc00::/7) and link-local (fe80::/10)
+    if (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80 {
         return false;
     }
-    // Link-local (fe80::/10)
-    if (seg[0] & 0xffc0) == 0xfe80 {
+    // Deprecated IPv4-compatible (::/96)
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
         return false;
     }
-    // Documentation (2001:db8::/32)
-    if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    if seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && (seg[2] == 0x0001 || (seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0))
+    {
+        return false;
+    }
+    // Discard-only (100::/64)
+    if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
+        return false;
+    }
+    // Teredo (2001::/32), benchmarking (2001:2::/48), ORCHID/ORCHIDv2 (2001:10::/28, 2001:20::/28),
+    // and documentation (2001:db8::/32)
+    if seg[0] == 0x2001
+        && (seg[1] == 0x0000
+            || (seg[1] == 0x0002 && seg[2] == 0)
+            || (seg[1] & 0xfff0) == 0x0010
+            || (seg[1] & 0xfff0) == 0x0020
+            || seg[1] == 0x0db8)
+    {
+        return false;
+    }
+    // 6to4 (2002::/16), RFC 9637 documentation (3fff::/20), and SRv6 (5f00::/16)
+    if seg[0] == 0x2002 || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0) || seg[0] == 0x5f00 {
         return false;
     }
     true
@@ -1347,5 +1369,98 @@ mod tests {
         let loaded = cs.load_nodes().unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].key, "3.3.3.3:8168");
+
+        // Saving identical node again leaves it intact (diff/upsert no-op path).
+        cs.save_nodes(&[make_node("3.3.3.3:8168", "3.3.3.3")])
+            .unwrap();
+        assert_eq!(cs.load_nodes().unwrap().len(), 1);
+
+        // Batched geo lookups and age/count pruning.
+        let mk_geo = |ts: u64| GeoRecord {
+            country_code: "US".into(),
+            country_name: "United States".into(),
+            city: "NYC".into(),
+            lat: 40.7,
+            lon: -74.0,
+            asn: "AS15169".into(),
+            fetched_at: ts,
+        };
+        cs.put_geo_batch(&[
+            ("1.1.1.1".into(), mk_geo(100)),
+            ("2.2.2.2".into(), mk_geo(200)),
+            ("3.3.3.3".into(), mk_geo(300)),
+            ("4.4.4.4".into(), mk_geo(400)),
+        ])
+        .unwrap();
+        let batch = cs
+            .get_geo_batch(&["1.1.1.1", "3.3.3.3", "9.9.9.9"])
+            .unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch["1.1.1.1"].fetched_at, 100);
+        assert_eq!(batch["3.3.3.3"].fetched_at, 300);
+
+        // Cutoff removes 1.1.1.1 (< 150), then max_entries=2 evicts oldest remaining (2.2.2.2).
+        let removed = cs.prune_geo_older_than(150, 2).unwrap();
+        assert_eq!(removed, 2);
+        assert!(cs.get_geo("1.1.1.1").unwrap().is_none());
+        assert!(cs.get_geo("2.2.2.2").unwrap().is_none());
+        assert!(cs.get_geo("3.3.3.3").unwrap().is_some());
+        assert!(cs.get_geo("4.4.4.4").unwrap().is_some());
+
+        drop(cs);
+        assert_eq!(CrawlerStore::node_count_read_only(dir.path()).unwrap(), 1);
+    }
+
+    #[test]
+    fn is_routable_ip_rejects_special_purpose_and_embedded_ipv6_ranges() {
+        for bad in [
+            "::1.2.3.4",
+            "::ffff:127.0.0.1",
+            "64:ff9b::1.2.3.4",
+            "64:ff9b:1::1",
+            "100::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:db8::1",
+            "2002:0102:0304::1",
+            "3fff::1",
+            "5f00::1",
+        ] {
+            let ip: IpAddr = bad.parse().unwrap();
+            assert!(!is_routable_ip(ip), "{bad} must not be routable");
+        }
+        for good in [
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "2a01:4f8::1",
+        ] {
+            let ip: IpAddr = good.parse().unwrap();
+            assert!(is_routable_ip(ip), "{good} must be routable");
+        }
+    }
+
+    #[test]
+    fn read_status_read_only_leaves_orphan_segments_untouched() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap();
+        let genesis = Block::genesis(Network::Regtest);
+        store.connect_blocks_batch(&[(0, &genesis)]).unwrap();
+        drop(store);
+
+        let orphan = dir.path().join("blocks").join("blk00001.dat");
+        std::fs::write(&orphan, b"uncommitted-orphan").unwrap();
+
+        let summary = ChainStore::read_status_read_only(dir.path(), Network::Regtest).unwrap();
+        assert_eq!(summary.indexed_height, Some(0));
+        assert!(
+            orphan.exists(),
+            "read_status_read_only must not mutate or delete orphan block segments"
+        );
+        assert!(
+            ChainStore::read_status_read_only(dir.path(), Network::Mainnet).is_err(),
+            "read_status_read_only must enforce network mismatch"
+        );
     }
 }

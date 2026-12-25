@@ -39,6 +39,10 @@ const MAX_ONION_PROBES_PER_CYCLE: usize = 256;
 const MAX_ENDPOINTS_PER_SUBNET: usize = 4;
 /// Maximum newly discovered gossip endpoints admitted per crawl cycle.
 const MAX_NEW_CANDIDATES_PER_CYCLE: usize = 4_096;
+/// Retention window for cached GeoIP entries before pruning (30 days).
+const GEO_RETENTION_SECS: u64 = 30 * 24 * 3600;
+/// Maximum cached GeoIP entries retained in `crawler.redb`.
+const MAX_GEO_CACHE_ENTRIES: usize = 100_000;
 
 /// Configuration for [`NetworkCrawler`].
 #[derive(Debug, Clone)]
@@ -203,13 +207,8 @@ impl NetworkCrawler {
                     }
                 }
             } else {
-                for n in &reachable {
-                    if !geo_map.contains_key(&n.host)
-                        && let Ok(Some(g)) = self.store.get_geo(&n.host)
-                    {
-                        geo_map.insert(n.host.clone(), g);
-                    }
-                }
+                let hosts: Vec<&str> = reachable.iter().map(|n| n.host.as_str()).collect();
+                geo_map = self.store.get_geo_batch(&hosts).unwrap_or_default();
             }
         }
         let mut mn_endpoints = HashMap::new();
@@ -551,11 +550,18 @@ impl NetworkCrawler {
                 || mn_endpoints.contains_key(k)
         });
 
-        // 5. Persist node table to `crawler.redb`.
+        // 5. Persist node table to `crawler.redb` and prune expired geo cache entries.
         let total_discovered = nodes.len();
         let all_nodes: Vec<CrawledNode> = nodes.into_values().collect();
         if let Err(e) = self.store.save_nodes(&all_nodes) {
             warn!("failed saving crawled nodes to crawler.redb: {e}");
+        }
+        let geo_cutoff = finish_now.saturating_sub(GEO_RETENTION_SECS);
+        if let Err(e) = self
+            .store
+            .prune_geo_older_than(geo_cutoff, MAX_GEO_CACHE_ENTRIES)
+        {
+            warn!("failed pruning stale geo cache entries: {e}");
         }
 
         // 6. Select recently reachable nodes and geolocate their unique IPs.

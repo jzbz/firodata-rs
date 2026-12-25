@@ -16,7 +16,7 @@ use firo::spark::{
     SpendTransactionVersion,
 };
 use firo::{Block, BlockHash, HeaderPow, Network, Transaction, TxType, Txid};
-use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition};
+use redb::{Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, Table, TableDefinition};
 
 use crate::blobs::{BlockBlobStore, PreparedBlob};
 use crate::error::{DbError, Result};
@@ -192,6 +192,70 @@ impl ChainStore {
         store.init_tables()?;
         store.reconcile_blob_tail()?;
         Ok(store)
+    }
+
+    /// Reads [`ChainSummary`] from `data_dir/chain.redb` in strictly read-only mode
+    /// without creating files, taking write locks, or reconciling `blocks/` segments.
+    pub fn read_status_read_only(
+        data_dir: impl AsRef<Path>,
+        network: Network,
+    ) -> Result<ChainSummary> {
+        let db_path = data_dir.as_ref().join("chain.redb");
+        let db = ReadOnlyDatabase::open(&db_path)?;
+        let txn = db.begin_read()?;
+        let meta = txn.open_table(META)?;
+
+        let expected_net = network.network_id();
+        if let Some(ver) = meta
+            .get(META_KEY_SCHEMA)?
+            .map(|v| decode::<u32>(v.value()))
+            .transpose()?
+        {
+            if ver != SCHEMA_VERSION {
+                return Err(DbError::Invariant(format!(
+                    "unsupported chain.redb schema version {ver} (expected {SCHEMA_VERSION})"
+                )));
+            }
+            if let Some(stored_net) = meta
+                .get(META_KEY_NETWORK)?
+                .map(|v| decode::<String>(v.value()))
+                .transpose()?
+            {
+                if stored_net != expected_net {
+                    return Err(DbError::Invariant(format!(
+                        "chain.redb was initialized for network '{stored_net}', cannot open as '{expected_net}'"
+                    )));
+                }
+            } else {
+                let expected_genesis = *network.params().genesis_hash.as_bytes();
+                let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT).ok();
+                let headers_tbl = txn.open_table(HEADERS_BY_HEIGHT).ok();
+                let stored_genesis = if let Some(b0) =
+                    blocks_tbl.as_ref().and_then(|t| t.get(0).ok().flatten())
+                {
+                    Some(decode::<BlockMeta>(b0.value())?.hash)
+                } else if let Some(h0) = headers_tbl.as_ref().and_then(|t| t.get(0).ok().flatten())
+                {
+                    Some(decode::<HeaderMeta>(h0.value())?.hash)
+                } else {
+                    None
+                };
+                if let Some(actual) = stored_genesis
+                    && actual != expected_genesis
+                {
+                    return Err(DbError::Invariant(format!(
+                        "chain.redb genesis hash does not match network '{expected_net}'"
+                    )));
+                }
+            }
+        }
+
+        let summary = meta
+            .get(META_KEY_SUMMARY)?
+            .map(|v| decode::<ChainSummary>(v.value()))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(summary)
     }
 
     /// Rewinds `blocks/blkNNNNN.dat` to the exact end offset of the highest committed block

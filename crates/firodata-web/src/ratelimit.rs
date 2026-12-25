@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::{HeaderValue, Request, Response, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
 use axum::middleware::Next;
 
 /// Maximum distinct client buckets tracked in memory.
@@ -40,10 +40,12 @@ pub struct RateLimitConfig {
     pub broadcast_rps: f64,
     /// Burst capacity for broadcast requests.
     pub broadcast_burst: f64,
-    /// Whether to trust `X-Real-IP` / `X-Forwarded-For` from a reverse proxy (e.g. Caddy).
+    /// Whether to trust reverse-proxy-overwritten `X-Real-IP` headers (e.g. from Caddy/Nginx).
     pub trust_proxy: bool,
     /// Maximum concurrent active `/ws` WebSocket connections.
     pub max_ws_connections: usize,
+    /// Maximum concurrent active `/ws` WebSocket connections per client IP (or IPv6 `/64`).
+    pub max_ws_per_ip: usize,
     /// Per-frame write timeout for `/ws` WebSocket sends.
     pub ws_send_timeout: Duration,
     /// Interval between server-initiated WebSocket `Ping` keepalive frames on `/ws`.
@@ -64,6 +66,7 @@ impl Default for RateLimitConfig {
             broadcast_burst: 3.0,
             trust_proxy: false,
             max_ws_connections: 1_024,
+            max_ws_per_ip: 16,
             ws_send_timeout: Duration::from_secs(10),
             ws_ping_interval: Duration::from_secs(30),
         }
@@ -191,29 +194,35 @@ impl RateLimiter {
     }
 
     fn client_ip(&self, req: &Request<Body>) -> IpAddr {
-        if self.cfg.trust_proxy {
-            if let Some(ip) = req
-                .headers()
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            {
-                return ip;
-            }
-            if let Some(ip) = req
-                .headers()
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
-                .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            {
-                return ip;
-            }
-        }
-        req.extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |ci| ci.0.ip())
+        client_ip_from_parts(
+            req.headers(),
+            req.extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0),
+            self.cfg.trust_proxy,
+        )
     }
+}
+
+/// Extracts the client IP from request headers and TCP peer address.
+///
+/// When `trust_proxy` is enabled, only `X-Real-IP` (which reverse proxies such as Caddy
+/// and Nginx overwrite from the actual peer socket) is trusted; client-spoofable
+/// `X-Forwarded-For` leftmost entries are never used as a fallback.
+pub(crate) fn client_ip_from_parts(
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+    trust_proxy: bool,
+) -> IpAddr {
+    if trust_proxy
+        && let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+    {
+        return ip;
+    }
+    peer_addr.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |sa| sa.ip())
 }
 
 /// Axum middleware enforcing tiered per-IP token-bucket rate limits.
@@ -248,7 +257,7 @@ pub async fn rate_limit_middleware(
 
 /// Collapses IPv6 clients to their `/64` subnet prefix and unwraps IPv4-mapped IPv6
 /// addresses so a single IPv6 allocation cannot create unbounded rate-limit buckets.
-fn normalize_ip(ip: IpAddr) -> IpAddr {
+pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
     firodata_db::normalize_ip_subnet(ip)
 }
 
@@ -305,6 +314,36 @@ mod tests {
         assert!(
             !v6_limiter.allow(b, 0, 0.0, 1.0),
             "hosts in the same IPv6 /64 should share one rate-limit bucket"
+        );
+    }
+
+    #[test]
+    fn client_ip_from_parts_trusts_only_x_real_ip_not_x_forwarded_for() {
+        let peer = Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            44321,
+        ));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.9, 198.51.100.7"),
+        );
+
+        // X-Forwarded-For alone must never override peer IP even when trust_proxy=true.
+        assert_eq!(
+            client_ip_from_parts(&headers, peer, true),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))
+        );
+
+        // X-Real-IP is honored only when trust_proxy=true.
+        headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.42"));
+        assert_eq!(
+            client_ip_from_parts(&headers, peer, true),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))
+        );
+        assert_eq!(
+            client_ip_from_parts(&headers, peer, false),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))
         );
     }
 }

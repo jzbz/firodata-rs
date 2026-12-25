@@ -57,6 +57,44 @@ fn deploy_sh_validates_cache_mb_upgrades_legacy_env_and_preserves_hand_edited_en
         "expected newline/control validation error, got: {nl_err}"
     );
 
+    // 2b. Non-HTTPS `--repo` schemes/options and unsafe `--branch` names must be rejected.
+    for bad_repo in [
+        "ext::sh -c id",
+        "file:///tmp/repo",
+        "--upload-pack=sh -c id",
+    ] {
+        let out = Command::new("bash")
+            .arg(&script)
+            .args(["--http", "--repo", bad_repo])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "deploy.sh must reject unsafe --repo '{bad_repo}'"
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("invalid --repo"),
+            "expected invalid --repo error for '{bad_repo}', got: {err}"
+        );
+    }
+    for bad_branch in ["-evil", "main..other", "bad branch"] {
+        let out = Command::new("bash")
+            .arg(&script)
+            .args(["--http", "--branch", bad_branch])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "deploy.sh must reject unsafe --branch '{bad_branch}'"
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("invalid --branch"),
+            "expected invalid --branch error for '{bad_branch}', got: {err}"
+        );
+    }
+
     // 3. `write_firodata_env_file` writes managed marker + mimalloc tuning on fresh install,
     //    upgrades pre-marker stock `/etc/default/firodata` cleanly, updates managed files,
     //    and preserves hand-edited files whose marker was removed.

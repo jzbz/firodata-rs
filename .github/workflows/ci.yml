@@ -78,8 +78,9 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           # - RUSTSEC-2023-0071: rsa 0.9.x Marvin Attack (private-key decryption
-          #   timing side-channel); pulled in transitively by tor-llcrypto, which
-          #   only uses rsa for public-key signature verification.
+          #   timing side-channel); pulled in transitively via tor-llcrypto,
+          #   tor-key-forge, and ssh-key-fork-arti (Arti client), none of which
+          #   perform RSA PKCS#1 v1.5 decryption in our crawler.
           # - RUSTSEC-2026-0387: crypto-bigint 0.5.5 is listed in Cargo.lock only
           #   via disabled optional p256/p384/p521 features on ssh-key-fork-arti
           #   and is not compiled (active crypto-bigint is 0.7.12, patched >= 0.7.6).

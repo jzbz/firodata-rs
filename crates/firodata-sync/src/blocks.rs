@@ -12,7 +12,7 @@ use firo::p2p::{Inventory, NetworkMessage};
 use firo::{Block, BlockHash, Network, Txid};
 use firodata_db::{ChainStore, ChainSummary, PreparedBlob, PreparedBlock};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::SyncStatus;
 use crate::error::{Result, SyncError};
@@ -372,7 +372,7 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
                 peer_timeout,
                 shutdown,
             )
-            .await;
+            .await
         }));
     }
     drop(tx);
@@ -608,7 +608,21 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
 
     drop(rx);
     for h in handles {
-        let _ = h.await;
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if post_err.is_none() {
+                    post_err = Some(e);
+                }
+            }
+            Err(e) => {
+                if post_err.is_none() {
+                    post_err = Some(SyncError::Protocol(format!(
+                        "block download worker panicked: {e}"
+                    )));
+                }
+            }
+        }
     }
 
     loop_res?;
@@ -650,6 +664,7 @@ fn build_live_events(batch: &[PreparedBlock]) -> Vec<LiveEvent> {
 type BlockChunk = Vec<(u32, BlockHash)>;
 type ChunkQueue = Arc<Mutex<LazyChunkQueue>>;
 
+#[derive(Debug)]
 enum PopOutcome {
     Chunk(BlockChunk),
     Backpressured,
@@ -719,22 +734,25 @@ impl LazyChunkQueue {
         Ok(())
     }
 
-    fn pop_if_allowed(&mut self, horizon: u32, buffered: usize, max_buffered: usize) -> PopOutcome {
-        if self.ready.is_empty()
-            && self.next_height <= self.target_height
-            && let Err(e) = self.refill()
-        {
-            error!("failed prefetching header hashes for block sync: {e}");
-            return PopOutcome::Exhausted;
+    fn pop_if_allowed(
+        &mut self,
+        horizon: u32,
+        buffered: usize,
+        max_buffered: usize,
+    ) -> Result<PopOutcome> {
+        if self.ready.is_empty() && self.next_height <= self.target_height {
+            self.refill()?;
         }
         let Some(front) = self.ready.front() else {
-            return PopOutcome::Exhausted;
+            return Ok(PopOutcome::Exhausted);
         };
         let front_needed_for_commit = front.first().is_some_and(|&(h, _)| h < horizon);
         if !front_needed_for_commit && buffered >= max_buffered {
-            return PopOutcome::Backpressured;
+            return Ok(PopOutcome::Backpressured);
         }
-        PopOutcome::Chunk(self.ready.pop_front().expect("checked non-empty"))
+        Ok(PopOutcome::Chunk(
+            self.ready.pop_front().expect("checked non-empty"),
+        ))
     }
 
     fn requeue_sorted(&mut self, chunk: BlockChunk) {
@@ -787,7 +805,7 @@ async fn download_worker(
     max_buffered: usize,
     peer_timeout: Duration,
     shutdown: watch::Receiver<bool>,
-) {
+) -> Result<()> {
     let mut peer_idx = worker_id % candidates.len();
     let mut conn = None;
     let mut consecutive_failures = 0usize;
@@ -795,7 +813,7 @@ async fn download_worker(
 
     loop {
         if *stop_rx.borrow_and_update() {
-            return;
+            return Ok(());
         }
 
         // Backpressure ahead-of-window chunks while always allowing chunks inside the active
@@ -808,18 +826,18 @@ async fn download_worker(
                 buffered_count.load(Ordering::Relaxed),
                 max_buffered,
             )
-        };
+        }?;
         let chunk = match pop {
             PopOutcome::Chunk(c) => c,
             PopOutcome::Backpressured => {
                 tokio::select! {
                     biased;
-                    () = crate::wait_for_shutdown(&mut stop_rx) => return,
+                    () = crate::wait_for_shutdown(&mut stop_rx) => return Ok(()),
                     () = tokio::time::sleep(Duration::from_millis(10)) => {}
                 }
                 continue;
             }
-            PopOutcome::Exhausted => return,
+            PopOutcome::Exhausted => return Ok(()),
         };
 
         // Ensure we have an active full-node connection, rotating across candidates on error.
@@ -829,7 +847,7 @@ async fn download_worker(
                 if *stop_rx.borrow_and_update() {
                     let mut q = queue.lock().await;
                     q.requeue_sorted(chunk);
-                    return;
+                    return Ok(());
                 }
                 let addr = candidates[peer_idx % candidates.len()];
                 peer_idx = peer_idx.wrapping_add(1);
@@ -838,7 +856,7 @@ async fn download_worker(
                     () = crate::wait_for_shutdown(&mut stop_rx) => {
                         let mut q = queue.lock().await;
                         q.requeue_sorted(chunk);
-                        return;
+                        return Ok(());
                     }
                     res = connect_peer(addr, network, 0, peer_timeout) => res,
                 };
@@ -863,11 +881,11 @@ async fn download_worker(
                 }
                 if consecutive_failures >= 3 {
                     warn!("worker {worker_id} could not connect to any full peer, exiting");
-                    return;
+                    return Ok(());
                 }
                 tokio::select! {
                     biased;
-                    () = crate::wait_for_shutdown(&mut stop_rx) => return,
+                    () = crate::wait_for_shutdown(&mut stop_rx) => return Ok(()),
                     () = tokio::time::sleep(Duration::from_secs(2)) => {}
                 }
                 continue;
@@ -1047,7 +1065,7 @@ async fn download_worker(
                     let mut q = queue.lock().await;
                     q.requeue_sorted(requeue);
                 }
-                return;
+                return Ok(());
             }
             Err(e) => {
                 warn!("worker {worker_id} ({peer_addr}) chunk error: {e}; rotating peer");
@@ -1062,7 +1080,7 @@ async fn download_worker(
                 }
                 if consecutive_failures >= candidates.len().saturating_mul(2).max(6) {
                     warn!("worker {worker_id} hit retry limit, exiting");
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -1587,6 +1605,43 @@ mod tests {
         assert_eq!(
             reopened.read_block(60).unwrap().unwrap().block_hash(),
             tip_hash
+        );
+    }
+
+    #[test]
+    fn lazy_chunk_queue_propagates_refill_errors_instead_of_exhausted() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap());
+        let genesis = Block::genesis(Network::Regtest);
+        store
+            .put_headers_batch(&[(
+                0,
+                HeaderMeta {
+                    hash: *genesis.block_hash().as_bytes(),
+                    prev_hash: [0u8; 32],
+                    merkle_root: *genesis.header.merkle_root.as_bytes(),
+                    version: genesis.header.version,
+                    time: genesis.header.time,
+                    bits: genesis.header.bits,
+                    pow_verified: true,
+                    pow_era: firodata_db::PowEra::FiroPow,
+                    chain_work: [0u8; 32],
+                },
+            )])
+            .unwrap();
+
+        let mut q = LazyChunkQueue::new(Arc::clone(&store), 0, 0, 1).unwrap();
+        // Force a second refill window pointing at a missing height.
+        assert!(matches!(
+            q.pop_if_allowed(u32::MAX, 0, 16).unwrap(),
+            PopOutcome::Chunk(_)
+        ));
+        q.target_height = 5;
+        let err = q.pop_if_allowed(u32::MAX, 0, 16);
+        assert!(
+            matches!(err, Err(SyncError::Protocol(ref msg)) if msg.contains("missing header at height 1")),
+            "expected missing header error on refill, got {err:?}"
         );
     }
 }

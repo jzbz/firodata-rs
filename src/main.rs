@@ -101,7 +101,7 @@ enum Command {
         #[arg(long, alias = "geo-asn-mmdb", env = "FIRODATA_GEO_ASN_MMDB")]
         geoip_asn: Option<PathBuf>,
 
-        /// Trust `X-Real-IP` / `X-Forwarded-For` headers when behind a reverse proxy (e.g. Caddy).
+        /// Trust reverse-proxy-overwritten `X-Real-IP` headers (e.g. from Caddy/Nginx).
         #[arg(long, env = "FIRODATA_TRUST_PROXY")]
         trust_proxy: bool,
 
@@ -317,40 +317,51 @@ async fn main() {
                 .with_events(events_tx.clone())
                 .with_tip_notify(tip_notify_rx);
 
-            spawn_shutdown_handler(shutdown_tx);
+            spawn_shutdown_handler(shutdown_tx.clone());
 
-            let mut bg_tasks = Vec::new();
+            let mut bg_tasks: tokio::task::JoinSet<&'static str> = tokio::task::JoinSet::new();
             if no_sync {
                 drop(sync_engine);
             } else {
                 let rx = shutdown_rx.clone();
-                bg_tasks.push(tokio::spawn(async move {
+                bg_tasks.spawn(async move {
                     sync_engine.run_forever(rx).await;
-                }));
+                    "sync_engine"
+                });
 
                 // Spawn rotating P2P listeners for live mempool, clsig, islock & broadcasts.
                 let live_cfg = LivePeerPoolConfig {
                     explicit_peers: connect_peers,
                     ..LivePeerPoolConfig::default()
                 };
-                bg_tasks.push(tokio::spawn(run_live_peer_pool(
-                    live_cfg,
-                    Arc::clone(&store),
-                    Arc::clone(&mempool),
-                    Arc::clone(&broadcaster),
-                    events_tx.clone(),
-                    tip_notify_tx,
-                    shutdown_rx.clone(),
-                )));
+                let store_live = Arc::clone(&store);
+                let mempool_live = Arc::clone(&mempool);
+                let broadcaster_live = Arc::clone(&broadcaster);
+                let events_live = events_tx.clone();
+                let shutdown_live = shutdown_rx.clone();
+                bg_tasks.spawn(async move {
+                    run_live_peer_pool(
+                        live_cfg,
+                        store_live,
+                        mempool_live,
+                        broadcaster_live,
+                        events_live,
+                        tip_notify_tx,
+                        shutdown_live,
+                    )
+                    .await;
+                    "live_peer_pool"
+                });
             }
 
             if no_crawl {
                 drop(crawler);
             } else {
                 let rx = shutdown_rx.clone();
-                bg_tasks.push(tokio::spawn(async move {
+                bg_tasks.spawn(async move {
                     crawler.run_forever(rx).await;
-                }));
+                    "crawler"
+                });
             }
 
             let state = AppState {
@@ -395,34 +406,51 @@ async fn main() {
 
             let mut stop_rx = shutdown_rx.clone();
             let mut force_rx = shutdown_rx.clone();
-            let server = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                while !*stop_rx.borrow_and_update() {
-                    if stop_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            });
-
-            tokio::select! {
-                res = server => {
-                    if let Err(e) = res {
-                        error!("HTTP server exited with error: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                () = async move {
-                    while !*force_rx.borrow_and_update() {
-                        if force_rx.changed().await.is_err() {
+            let mut server = std::pin::pin!(std::future::IntoFuture::into_future(
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    while !*stop_rx.borrow_and_update() {
+                        if stop_rx.changed().await.is_err() {
                             break;
                         }
                     }
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                } => {
-                    warn!("HTTP graceful shutdown timed out after 3s; forcing exit");
+                })
+            ));
+            let mut force_timer = std::pin::pin!(async move {
+                while !*force_rx.borrow_and_update() {
+                    if force_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            });
+
+            let mut bg_task_failed = false;
+            loop {
+                let shutdown_requested = *shutdown_rx.borrow();
+                tokio::select! {
+                    res = &mut server => {
+                        if let Err(e) = res {
+                            error!("HTTP server exited with error: {e}");
+                            bg_task_failed = true;
+                        }
+                        break;
+                    }
+                    () = &mut force_timer => {
+                        warn!("HTTP graceful shutdown timed out after 3s; forcing exit");
+                        break;
+                    }
+                    Some(joined) = bg_tasks.join_next(), if !bg_tasks.is_empty() && !shutdown_requested => {
+                        bg_task_failed = true;
+                        match joined {
+                            Ok(name) => error!("background task `{name}` exited unexpectedly; initiating shutdown"),
+                            Err(e) => error!("background task panicked ({e}); initiating shutdown"),
+                        }
+                        let _ = shutdown_tx.send(true);
+                    }
                 }
             }
 
@@ -433,9 +461,18 @@ async fn main() {
                 );
                 let deadline = tokio::time::Instant::now() + BG_SHUTDOWN_TIMEOUT;
                 let mut timed_out = false;
-                for handle in bg_tasks {
-                    if tokio::time::timeout_at(deadline, handle).await.is_err() {
-                        timed_out = true;
+                while !bg_tasks.is_empty() {
+                    match tokio::time::timeout_at(deadline, bg_tasks.join_next()).await {
+                        Ok(Some(Err(e))) => {
+                            error!("background task panicked during shutdown: {e}");
+                            bg_task_failed = true;
+                        }
+                        Ok(Some(Ok(_))) => {}
+                        Ok(None) => break,
+                        Err(_) => {
+                            timed_out = true;
+                            break;
+                        }
                     }
                 }
                 if timed_out {
@@ -457,53 +494,46 @@ async fn main() {
                     "exiting with background database references still active; next startup may run allocator repair"
                 );
             }
-        }
-        Command::Status => {
-            let store = open_chain_store(false, false);
-            match store.chain_summary() {
-                Ok(s) => {
-                    let crawled_count = if cli.data_dir.join("crawler.redb").is_file() {
-                        CrawlerStore::open(&cli.data_dir)
-                            .ok()
-                            .and_then(|c| c.load_nodes().ok())
-                            .map_or(0, |v| v.len())
-                    } else {
-                        0
-                    };
-                    println!("network:        {}", cli.network);
-                    println!(
-                        "headers:        {} ({})",
-                        s.header_height
-                            .map_or_else(|| "none".into(), |h| h.to_string()),
-                        BlockHash::from_bytes(s.header_hash)
-                    );
-                    println!(
-                        "indexed:        {} ({})",
-                        s.indexed_height
-                            .map_or_else(|| "none".into(), |h| h.to_string()),
-                        BlockHash::from_bytes(s.indexed_hash)
-                    );
-                    println!("total_txs:      {}", s.total_txs);
-                    println!("total_issued:   {}", Amount::from_sat(s.total_issued_sat));
-                    println!(
-                        "spark:          {} mints / {} spends",
-                        s.total_spark_mints, s.total_spark_spends
-                    );
-                    println!(
-                        "masternodes:    {}/{} valid (at height {})",
-                        s.mn_valid,
-                        s.mn_total,
-                        s.mn_list_height
-                            .map_or_else(|| "none".into(), |h| h.to_string())
-                    );
-                    println!("crawled_nodes:  {crawled_count}");
-                }
-                Err(e) => {
-                    error!("failed reading chain summary: {e}");
-                    std::process::exit(1);
-                }
+            if bg_task_failed {
+                std::process::exit(1);
             }
         }
+        Command::Status => match ChainStore::read_status_read_only(&cli.data_dir, cli.network) {
+            Ok(s) => {
+                let crawled_count = CrawlerStore::node_count_read_only(&cli.data_dir).unwrap_or(0);
+                println!("network:        {}", cli.network);
+                println!(
+                    "headers:        {} ({})",
+                    s.header_height
+                        .map_or_else(|| "none".into(), |h| h.to_string()),
+                    BlockHash::from_bytes(s.header_hash)
+                );
+                println!(
+                    "indexed:        {} ({})",
+                    s.indexed_height
+                        .map_or_else(|| "none".into(), |h| h.to_string()),
+                    BlockHash::from_bytes(s.indexed_hash)
+                );
+                println!("total_txs:      {}", s.total_txs);
+                println!("total_issued:   {}", Amount::from_sat(s.total_issued_sat));
+                println!(
+                    "spark:          {} mints / {} spends",
+                    s.total_spark_mints, s.total_spark_spends
+                );
+                println!(
+                    "masternodes:    {}/{} valid (at height {})",
+                    s.mn_valid,
+                    s.mn_total,
+                    s.mn_list_height
+                        .map_or_else(|| "none".into(), |h| h.to_string())
+                );
+                println!("crawled_nodes:  {crawled_count}");
+            }
+            Err(e) => {
+                error!("failed reading chain summary: {e}");
+                std::process::exit(1);
+            }
+        },
         Command::Rollback { to_height } => {
             let store = open_chain_store(true, false);
             let before = match store.chain_summary() {

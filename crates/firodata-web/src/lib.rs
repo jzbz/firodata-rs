@@ -39,7 +39,9 @@ pub fn build_router(state: AppState) -> Router {
 pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) -> Router {
     let limiter = RateLimiter::new(rate_limit);
     let ws_limiter = api::WsLimiter::new(rate_limit.max_ws_connections, rate_limit.ws_send_timeout)
-        .with_ping_interval(rate_limit.ws_ping_interval);
+        .with_ping_interval(rate_limit.ws_ping_interval)
+        .with_per_ip_limit(rate_limit.max_ws_per_ip)
+        .with_trust_proxy(rate_limit.trust_proxy);
     let dl_limiter = pages::DownloadLimiter::new(rate_limit.max_concurrent_downloads);
     let web_caches = state::WebCaches::default();
     Router::new()
@@ -100,7 +102,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .layer(SetResponseHeaderLayer::overriding(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'",
             ),
         ))
         .layer(SetResponseHeaderLayer::overriding(
@@ -1441,5 +1443,177 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(verify_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn csp_omits_unsafe_inline_and_theme_asset_serves_ok() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let (events_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            store,
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus::default())),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            events_tx,
+            shutdown: tokio::sync::watch::channel(false).1,
+            network: Network::Mainnet,
+        };
+        let app = build_router(state);
+
+        let home = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(home.status(), StatusCode::OK);
+        let csp = home
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            csp.contains("script-src 'self';")
+                && !csp.contains("script-src 'self' 'unsafe-inline'"),
+            "CSP script-src must not permit 'unsafe-inline': {csp}"
+        );
+        let html = String::from_utf8(
+            axum::body::to_bytes(home.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            html.contains("/public/js/theme.js?v="),
+            "base.html must load versioned external theme bootstrap script"
+        );
+
+        let theme_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/public/js/theme.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(theme_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn websocket_enforces_per_ip_cap_and_closes_idle_no_pong_clients() {
+        use std::net::SocketAddr;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let state = AppState {
+            store,
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus::default())),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            events_tx,
+            shutdown: shutdown_rx.clone(),
+            network: Network::Mainnet,
+        };
+        let app = build_router_with_config(
+            state,
+            RateLimitConfig {
+                max_ws_connections: 10,
+                max_ws_per_ip: 1,
+                ws_ping_interval: Duration::from_millis(60),
+                ws_send_timeout: Duration::from_secs(1),
+                ..RateLimitConfig::default()
+            },
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut stop = shutdown_rx;
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                while !*stop.borrow_and_update() {
+                    if stop.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+        });
+
+        let ws_req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        let mut s1 = TcpStream::connect(addr).await.unwrap();
+        s1.write_all(ws_req.as_bytes()).await.unwrap();
+        let mut buf1 = vec![0u8; 512];
+        let n1 = tokio::time::timeout(Duration::from_secs(2), s1.read(&mut buf1))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp1 = String::from_utf8_lossy(&buf1[..n1]);
+        assert!(
+            resp1.starts_with("HTTP/1.1 101"),
+            "first WS connection must succeed: {resp1}"
+        );
+
+        // Second connection from the same IP must be rejected with 429 Too Many Requests.
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        s2.write_all(ws_req.as_bytes()).await.unwrap();
+        let mut buf2 = vec![0u8; 512];
+        let n2 = tokio::time::timeout(Duration::from_secs(2), s2.read(&mut buf2))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp2 = String::from_utf8_lossy(&buf2[..n2]);
+        assert!(
+            resp2.starts_with("HTTP/1.1 429"),
+            "second WS connection from same IP must hit 429 per-IP cap: {resp2}"
+        );
+        drop(s2);
+
+        // Silent client never answers Pings; server must close it within ~2 * ping_interval.
+        let mut closed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let mut chunk = [0u8; 256];
+            match tokio::time::timeout(Duration::from_millis(500), s1.read(&mut chunk)).await {
+                Ok(Ok(0)) => {
+                    closed = true;
+                    break;
+                }
+                Ok(Ok(n)) => {
+                    // Check for WebSocket Close frame (opcode 0x8) or continue until EOF.
+                    if chunk[..n]
+                        .windows(2)
+                        .any(|w| (w[0] & 0x0f) == 0x08 && (w[0] & 0x80) != 0)
+                    {
+                        closed = true;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            closed,
+            "silent /ws client failing to answer Pings must be closed by server"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), server_handle).await;
     }
 }

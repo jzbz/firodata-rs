@@ -146,4 +146,5 @@ sudo systemctl restart firodata
 Pass via `--extra-args` on `deploy.sh` or edit `/etc/default/firodata` and restart `firodata.service`:
 - `FIRODATA_CACHE_MB=1024` — increase `redb` cache during Initial Block Download (IBD) for faster indexing.
 - Tor v3 `.onion` probing is **enabled by default** via the embedded pure-Rust Arti client (state/cache under `/var/lib/firodata/arti`). Pass `--no-tor` (or `FIRODATA_NO_TOR=true`) to disable Tor probing, or `--socks5 127.0.0.1:9050` to use an external Tor daemon instead.
-- `--geoip-city /path/to/City.mmdb --geoip-asn /path/to/ASN.mmdb` — switch from cached `ip-api.com` batch lookups to local offline `.mmdb` databases.
+- `--geoip-city /path/to/City.mmdb --geoip-asn /path/to/ASN.mmdb` — switch from cached `ip-api.com` batch lookups to local offline `.mmdb` databases. (The free `ip-api.com` batch endpoint requires plaintext HTTP and responses are sanitized with redirects disabled; use local `.mmdb` files if you do not want outbound plaintext GeoIP queries.)
+- `--trust-proxy` (`FIRODATA_TRUST_PROXY=true`) — trusts reverse-proxy-overwritten `X-Real-IP` headers for per-IP rate limiting and WebSocket connection caps (`X-Forwarded-For` is ignored to prevent client spoofing).
