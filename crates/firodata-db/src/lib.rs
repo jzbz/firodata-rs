@@ -1661,4 +1661,77 @@ mod tests {
         assert_eq!(store.cached_quorums().unwrap().len(), 0);
         assert!(store.quorum_generation() > qgen_before);
     }
+
+    #[test]
+    fn opening_v1_schema_migrates_addr_txs_in_place_without_resync() {
+        let dir = tempdir().unwrap();
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0xaa; 20]), Network::Mainnet);
+        let bob = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0xbb; 20]), Network::Mainnet);
+        let alice_key = AddrKey::from_address(&alice);
+        let bob_key = AddrKey::from_address(&bob);
+
+        let genesis = Block::genesis(Network::Mainnet);
+        let cb1 = make_coinbase(1, alice.script_pubkey(), 50_0000_0000);
+        let cb1_txid = cb1.txid();
+        let blk1 = make_block(&genesis, 1_750_000_000, vec![cb1]);
+
+        let cb2 = make_coinbase(2, bob.script_pubkey(), 50_0000_0000);
+        let cb2_txid = cb2.txid();
+        let spend = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(49_9990_0000),
+                bob.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let spend_txid = spend.txid();
+        let blk2 = make_block(&blk1, 1_750_000_150, vec![cb2, spend]);
+
+        {
+            let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+            store
+                .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+                .unwrap();
+            store.debug_downgrade_to_v1_schema().unwrap();
+            assert!(store.debug_has_v1_addr_txs_table().unwrap());
+        }
+
+        // Read-only status must work on unmigrated v1 DB without mutating it.
+        let ro_summary = ChainStore::read_status_read_only(dir.path(), Network::Mainnet).unwrap();
+        assert_eq!(ro_summary.indexed_height, Some(2));
+
+        // Opening the v1 store migrates `addr_txs` -> `addr_txs_v2` automatically in place.
+        let migrated = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        assert!(
+            !migrated.debug_has_v1_addr_txs_table().unwrap(),
+            "legacy v1 addr_txs table must be deleted after migration"
+        );
+        assert_eq!(
+            migrated.list_addr_txs(&alice_key, None, 10).unwrap(),
+            vec![
+                (2, 1, -50_0000_0000, spend_txid),
+                (1, 0, 50_0000_0000, cb1_txid),
+            ]
+        );
+        assert_eq!(
+            migrated.list_addr_txs(&bob_key, None, 10).unwrap(),
+            vec![
+                (2, 1, 49_9990_0000, spend_txid),
+                (2, 0, 50_0000_0000, cb2_txid),
+            ]
+        );
+        drop(migrated);
+
+        // Subsequent reopen works directly on schema v2.
+        let reopened = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        assert_eq!(reopened.chain_summary().unwrap().indexed_height, Some(2));
+        assert_eq!(
+            reopened.list_addr_txs(&alice_key, None, 10).unwrap().len(),
+            2
+        );
+    }
 }

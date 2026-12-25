@@ -5,9 +5,11 @@ use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Instant;
 
 use firo::evo::{FinalCommitment, SimplifiedMnList};
 use firo::primitives::encoding::Decodable;
@@ -62,7 +64,9 @@ const UTXOS: TableDefinition<OutPointKey<'_>, &[u8]> = TableDefinition::new("utx
 const SPENT_BY: TableDefinition<OutPointKey<'_>, OutPointKey<'_>> =
     TableDefinition::new("spent_by");
 const ADDR_SUMMARY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("addr_summary");
-const ADDR_TXS: TableDefinition<(&[u8], u32, u32), &[u8]> = TableDefinition::new("addr_txs");
+/// Legacy v1 `addr_txs` table storing signed satoshi deltas without `txid`.
+const ADDR_TXS_V1: TableDefinition<(&[u8], u32, u32), i64> = TableDefinition::new("addr_txs");
+const ADDR_TXS: TableDefinition<(&[u8], u32, u32), &[u8]> = TableDefinition::new("addr_txs_v2");
 const ADDR_UTXOS: TableDefinition<(&[u8], &[u8], u32), u64> = TableDefinition::new("addr_utxos");
 const SPARK_EVENTS: TableDefinition<(u32, u32), &[u8]> = TableDefinition::new("spark_events");
 const SPARK_NAMES: TableDefinition<&str, &[u8]> = TableDefinition::new("spark_names");
@@ -234,7 +238,7 @@ impl ChainStore {
             .map(|v| decode::<u32>(v.value()))
             .transpose()?
         {
-            if ver != SCHEMA_VERSION {
+            if ver != 1 && ver != SCHEMA_VERSION {
                 return Err(DbError::Invariant(format!(
                     "unsupported chain.redb schema version {ver} (expected {SCHEMA_VERSION}); remove old data and re-sync"
                 )));
@@ -356,8 +360,9 @@ impl ChainStore {
         self.write_gen.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Ensures every table exists and initializes schema metadata if fresh.
+    /// Ensures every table exists, validates schema/network metadata, and migrates v1 DBs in place.
     fn init_tables(&self) -> Result<()> {
+        let mut needs_v1_migration = false;
         let txn = self.db.begin_write()?;
         {
             let mut meta = txn.open_table(META)?;
@@ -369,7 +374,6 @@ impl ChainStore {
             let _ = txn.open_table(UTXOS)?;
             let _ = txn.open_table(SPENT_BY)?;
             let _ = txn.open_table(ADDR_SUMMARY)?;
-            let _ = txn.open_table(ADDR_TXS)?;
             let _ = txn.open_table(ADDR_UTXOS)?;
             let _ = txn.open_table(SPARK_EVENTS)?;
             let _ = txn.open_table(SPARK_NAMES)?;
@@ -384,7 +388,7 @@ impl ChainStore {
                 .map(|v| decode::<u32>(v.value()))
                 .transpose()?;
             if let Some(ver) = existing_ver {
-                if ver != SCHEMA_VERSION {
+                if ver != 1 && ver != SCHEMA_VERSION {
                     return Err(DbError::Invariant(format!(
                         "unsupported chain.redb schema version {ver} (expected {SCHEMA_VERSION}); remove old data and re-sync"
                     )));
@@ -417,7 +421,13 @@ impl ChainStore {
                     }
                     meta.insert(META_KEY_NETWORK, encode(&expected_net)?.as_slice())?;
                 }
+                if ver == 1 {
+                    needs_v1_migration = true;
+                } else {
+                    let _ = txn.open_table(ADDR_TXS)?;
+                }
             } else {
+                let _ = txn.open_table(ADDR_TXS)?;
                 meta.insert(META_KEY_SCHEMA, encode(&SCHEMA_VERSION)?.as_slice())?;
                 meta.insert(META_KEY_NETWORK, encode(&expected_net)?.as_slice())?;
                 meta.insert(
@@ -427,7 +437,221 @@ impl ChainStore {
             }
         }
         txn.commit()?;
+
+        if needs_v1_migration {
+            self.migrate_v1_to_v2()?;
+        }
         Ok(())
+    }
+
+    /// Migrates a schema v1 database (`addr_txs` storing `i64` delta) to schema v2
+    /// (`addr_txs_v2` storing `[delta_le: 8, txid: 32]`) in place using bounded-memory
+    /// height windows over `tx_loc`, then deletes legacy `addr_txs` and bumps `schema_version`
+    /// atomically. Safe to re-run after an interrupted attempt.
+    fn migrate_v1_to_v2(&self) -> Result<()> {
+        const MAX_TX_MAP_ENTRIES: usize = 4_000_000;
+        const WRITE_BATCH_ROWS: usize = 200_000;
+
+        let started = Instant::now();
+        let summary = self.chain_summary()?;
+        tracing::info!(
+            "migrating chain.redb schema v1 -> v2 (indexed_height={:?}, total_txs={})...",
+            summary.indexed_height,
+            summary.total_txs
+        );
+
+        // Clear any partial `addr_txs_v2` left behind by an interrupted prior attempt.
+        {
+            let wtxn = self.db.begin_write()?;
+            let _ = wtxn.delete_table(ADDR_TXS)?;
+            let _ = wtxn.open_table(ADDR_TXS)?;
+            wtxn.commit()?;
+        }
+
+        let mut migrated_rows = 0u64;
+        let mut last_logged_m = 0u64;
+
+        let has_v1_table = {
+            let rtxn = self.db.begin_read()?;
+            match rtxn.open_table(ADDR_TXS_V1) {
+                Ok(_) => true,
+                Err(redb::TableError::TableDoesNotExist(_)) => false,
+                Err(e) => return Err(e.into()),
+            }
+        };
+
+        if has_v1_table && let Some(tip_h) = summary.indexed_height {
+            let total_heights = u64::from(tip_h).saturating_add(1);
+            let desired_passes = (summary.total_txs as usize)
+                .div_ceil(MAX_TX_MAP_ENTRIES)
+                .max(1) as u64;
+            let passes = desired_passes.min(total_heights).max(1);
+            let mut batch: Vec<([u8; 21], u32, u32, [u8; 40])> =
+                Vec::with_capacity(WRITE_BATCH_ROWS);
+
+            for pass in 0..passes {
+                let h_lo = ((pass * total_heights) / passes) as u32;
+                let h_hi = ((((pass + 1) * total_heights) / passes) - 1) as u32;
+
+                // Build a compact sorted `(height<<32 | tx_idx, txid)` lookup table for this height window.
+                let mut tx_map: Vec<(u64, [u8; 32])> = Vec::new();
+                {
+                    let rtxn = self.db.begin_read()?;
+                    let tx_loc_tbl = rtxn.open_table(TX_LOC)?;
+                    for item in tx_loc_tbl.iter()? {
+                        let (k, v) = item?;
+                        let loc: TxLoc = decode(v.value())?;
+                        if loc.height >= h_lo && loc.height <= h_hi {
+                            let txid_bytes: [u8; 32] = k.value().try_into().map_err(|_| {
+                                DbError::Invariant(
+                                    "corrupt tx_loc key length during v1->v2 migration".into(),
+                                )
+                            })?;
+                            let pos = (u64::from(loc.height) << 32) | u64::from(loc.tx_index);
+                            tx_map.push((pos, txid_bytes));
+                        }
+                    }
+                }
+                tx_map.sort_unstable_by_key(|&(pos, _)| pos);
+
+                // Stream `addr_txs` in ascending key order and write chunks into `addr_txs_v2`.
+                let mut cursor: Option<([u8; 21], u32, u32)> = None;
+                let mut fallback_block: Option<(u32, Option<Block>)> = None;
+                loop {
+                    batch.clear();
+                    let mut exhausted = true;
+                    {
+                        let rtxn = self.db.begin_read()?;
+                        let v1_tbl = rtxn.open_table(ADDR_TXS_V1)?;
+                        let iter = match &cursor {
+                            None => v1_tbl.iter()?,
+                            Some((ak, h, idx)) => v1_tbl.range((
+                                Bound::Excluded((ak.as_slice(), *h, *idx)),
+                                Bound::Unbounded,
+                            ))?,
+                        };
+                        for item in iter {
+                            let (k, v) = item?;
+                            let (ak_slice, height, tx_idx) = k.value();
+                            if height < h_lo || height > h_hi {
+                                continue;
+                            }
+                            let ak: [u8; 21] = ak_slice.try_into().map_err(|_| {
+                                DbError::Invariant(
+                                    "corrupt addr_txs key length during v1->v2 migration".into(),
+                                )
+                            })?;
+                            let pos = (u64::from(height) << 32) | u64::from(tx_idx);
+                            let txid_bytes =
+                                if let Ok(i) = tx_map.binary_search_by_key(&pos, |&(p, _)| p) {
+                                    tx_map[i].1
+                                } else {
+                                    // Fallback for overwritten duplicate coinbase txids (BIP30).
+                                    if fallback_block.as_ref().is_none_or(|(bh, _)| *bh != height) {
+                                        fallback_block = Some((height, self.read_block(height)?));
+                                    }
+                                    fallback_block
+                                        .as_ref()
+                                        .and_then(|(_, b)| b.as_ref())
+                                        .and_then(|b| b.transactions.get(tx_idx as usize))
+                                        .map_or([0u8; 32], |t| *t.txid().as_bytes())
+                                };
+                            batch.push((
+                                ak,
+                                height,
+                                tx_idx,
+                                encode_addr_tx_val(v.value(), &txid_bytes),
+                            ));
+                            if batch.len() >= WRITE_BATCH_ROWS {
+                                cursor = Some((ak, height, tx_idx));
+                                exhausted = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if !batch.is_empty() {
+                        let mut wtxn = self.db.begin_write()?;
+                        wtxn.set_durability(redb::Durability::None)?;
+                        {
+                            let mut v2_tbl = wtxn.open_table(ADDR_TXS)?;
+                            for (ak, h, idx, val) in &batch {
+                                v2_tbl.insert((ak.as_slice(), *h, *idx), val.as_slice())?;
+                            }
+                        }
+                        wtxn.commit()?;
+                        migrated_rows += batch.len() as u64;
+                        if migrated_rows / 1_000_000 > last_logged_m {
+                            last_logged_m = migrated_rows / 1_000_000;
+                            tracing::info!(
+                                "migrating chain.redb v1 -> v2 (pass {}/{}): {} addr_txs rows...",
+                                pass + 1,
+                                passes,
+                                migrated_rows
+                            );
+                        }
+                    }
+
+                    if exhausted {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Final durable commit: remove legacy v1 `addr_txs` table and bump schema version to 2.
+        let wtxn = self.db.begin_write()?;
+        {
+            let _ = wtxn.open_table(ADDR_TXS)?;
+            let _ = wtxn.delete_table(ADDR_TXS_V1)?;
+            let mut meta = wtxn.open_table(META)?;
+            meta.insert(META_KEY_SCHEMA, encode(&SCHEMA_VERSION)?.as_slice())?;
+        }
+        wtxn.commit()?;
+        self.bump_write_gen();
+
+        tracing::info!(
+            "chain.redb schema migration v1 -> v2 complete ({migrated_rows} addr_txs rows in {:.1}s)",
+            started.elapsed().as_secs_f64()
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_downgrade_to_v1_schema(&self) -> Result<()> {
+        let mut rows: Vec<([u8; 21], u32, u32, i64)> = Vec::new();
+        {
+            let rtxn = self.db.begin_read()?;
+            let v2_tbl = rtxn.open_table(ADDR_TXS)?;
+            for item in v2_tbl.iter()? {
+                let (k, v) = item?;
+                let (ak, h, idx) = k.value();
+                let (delta, _) = decode_addr_tx_val(v.value())?;
+                rows.push((ak.try_into().expect("21-byte addr_key"), h, idx, delta));
+            }
+        }
+        let wtxn = self.db.begin_write()?;
+        {
+            let _ = wtxn.delete_table(ADDR_TXS)?;
+            let mut v1_tbl = wtxn.open_table(ADDR_TXS_V1)?;
+            for (ak, h, idx, delta) in &rows {
+                v1_tbl.insert((ak.as_slice(), *h, *idx), *delta)?;
+            }
+            let mut meta = wtxn.open_table(META)?;
+            meta.insert(META_KEY_SCHEMA, encode(&1u32)?.as_slice())?;
+        }
+        wtxn.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_has_v1_addr_txs_table(&self) -> Result<bool> {
+        let rtxn = self.db.begin_read()?;
+        match rtxn.open_table(ADDR_TXS_V1) {
+            Ok(_) => Ok(true),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Returns the current [`ChainSummary`].
