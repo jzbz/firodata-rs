@@ -249,3 +249,93 @@ fn crawl_subcommand_does_not_create_chain_db_and_tolerates_locked_chain_db() {
         String::from_utf8_lossy(&out_locked.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn serve_exits_zero_on_sigint_with_active_crawler_and_keepalive_http() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let bin = env!("CARGO_BIN_EXE_firodata");
+    let guard = TempDirGuard::new("serve-sigint");
+    let data_dir = guard.0.join("state");
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let listen_addr = format!("127.0.0.1:{port}");
+
+    let child = Command::new(bin)
+        .args([
+            "--network",
+            "regtest",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "serve",
+            "--listen",
+            &listen_addr,
+            "--no-sync",
+            "--no-tor",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut keepalive = loop {
+        if let Ok(stream) = TcpStream::connect(&listen_addr) {
+            break stream;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "firodata serve failed to start listening on {listen_addr}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    keepalive
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    keepalive
+        .write_all(
+            b"GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .unwrap();
+    let mut resp_buf = [0u8; 512];
+    let n = keepalive.read(&mut resp_buf).unwrap();
+    assert!(n > 0, "expected HTTP response from /api/v1/status");
+
+    std::thread::sleep(Duration::from_millis(100));
+
+    let pid = Pid::from_raw(child.id() as i32).expect("valid child pid");
+    kill_process(pid, Signal::INT).unwrap();
+
+    std::thread::sleep(Duration::from_millis(150));
+    drop(keepalive);
+
+    let out = child.wait_with_output().unwrap();
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "firodata serve must exit 0 on SIGINT (got {:?}):\n{combined}",
+        out.status.code()
+    );
+    assert!(
+        !combined.contains("exited unexpectedly"),
+        "clean SIGINT shutdown must not log unexpected background task exit:\n{combined}"
+    );
+    assert!(
+        combined.contains("databases flushed and closed cleanly"),
+        "expected clean database close log:\n{combined}"
+    );
+}

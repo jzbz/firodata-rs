@@ -12,7 +12,7 @@ use firo::pow::{EpochContext, clamped_epoch_number, verify_header};
 use firo::{Block, BlockHash, BlockHeader, HeaderPow, Network};
 use firodata_db::{ChainStore, HeaderMeta, PowEra};
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::checkpoints::{
     add_u256_be, block_work_from_bits, highest_checkpoint_at_or_below, is_checkpoint_height,
@@ -26,6 +26,12 @@ const MAX_DISCOVERED_PEERS: usize = 256;
 const HEADER_REPLY_DEADLINE: Duration = Duration::from_secs(60);
 /// Maximum non-`Headers` frames tolerated while waiting for a single `Headers` reply.
 const MAX_NON_MATCHING_FRAMES: usize = 256;
+/// Maximum headers in an unsolicited BIP130 `sendheaders` tip announcement that may be ignored
+/// if its parent is unknown while waiting for a `getheaders` reply (`firod` caps unsolicited
+/// header announcements at 8 headers).
+const MAX_UNSOLICITED_HEADER_ANNOUNCEMENT: usize = 8;
+/// Maximum unsolicited disconnected `Headers` announcements ignored per `getheaders` reply.
+const MAX_UNSOLICITED_HEADER_FRAMES: usize = 8;
 /// Maximum unverified pre-checkpoint headers buffered in memory awaiting the next checkpoint
 /// (largest Mainnet pre-ProgPoW gap is `121_378..=341_100` = 219,722 headers).
 const MAX_UNANCHORED_BUFFER_HEADERS: usize = 250_000;
@@ -489,6 +495,7 @@ pub async fn sync_headers_from_peer(
 
             let deadline = Instant::now() + HEADER_REPLY_DEADLINE;
             let mut non_matching_frames = 0usize;
+            let mut unsolicited_headers = 0usize;
             let batch_opt = loop {
                 if *stop_rx.borrow_and_update() {
                     stopped_by_cap_or_shutdown = true;
@@ -510,7 +517,57 @@ pub async fn sync_headers_from_peer(
                     }
                 };
                 match msg {
-                    NetworkMessage::Headers(h) => break Some(h.headers),
+                    NetworkMessage::Headers(h) => {
+                        if h.headers.is_empty() {
+                            break Some(h.headers);
+                        }
+                        let first_prev = h.headers[0].prev_blockhash;
+                        let first_prev_bytes = *first_prev.as_bytes();
+                        let expected_tip_hash =
+                            if let Some((_, last_meta)) = pending_unanchored.last() {
+                                last_meta.hash
+                            } else if let Some((_, last_meta)) = coalesced_ready.last() {
+                                last_meta.hash
+                            } else {
+                                persisted_tip.1
+                            };
+                        if first_prev_bytes == expected_tip_hash {
+                            break Some(h.headers);
+                        }
+                        let parent_known = pending_unanchored
+                            .iter()
+                            .any(|(_, m)| m.hash == first_prev_bytes)
+                            || coalesced_ready
+                                .iter()
+                                .any(|(_, m)| m.hash == first_prev_bytes)
+                            || store.get_header_height_by_hash(&first_prev)?.is_some();
+                        if parent_known {
+                            break Some(h.headers);
+                        }
+                        if h.headers.len() <= MAX_UNSOLICITED_HEADER_ANNOUNCEMENT
+                            && unsolicited_headers < MAX_UNSOLICITED_HEADER_FRAMES
+                        {
+                            unsolicited_headers += 1;
+                            non_matching_frames += 1;
+                            if non_matching_frames > MAX_NON_MATCHING_FRAMES {
+                                return Err(SyncError::Protocol(
+                                    "peer sent too many non-headers frames while waiting for headers"
+                                        .into(),
+                                ));
+                            }
+                            debug!(
+                                "ignoring unsolicited disconnected headers announcement ({} header(s), unknown parent {first_prev}) while waiting for getheaders reply",
+                                h.headers.len()
+                            );
+                            continue;
+                        }
+                        if !pending_unanchored.is_empty() {
+                            break Some(h.headers);
+                        }
+                        return Err(SyncError::Protocol(format!(
+                            "received disconnected headers starting from unknown parent {first_prev}"
+                        )));
+                    }
                     other => {
                         non_matching_frames += 1;
                         if non_matching_frames > MAX_NON_MATCHING_FRAMES {

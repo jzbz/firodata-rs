@@ -102,7 +102,8 @@ pub async fn discover_candidates_with_shutdown(
     out
 }
 
-/// Builds a sync-oriented [`PeerConfig`] for `network`.
+/// Builds a sync-oriented [`PeerConfig`] for `network` with transaction relay and
+/// `sendheaders` enabled (suitable for live mempool/tip streaming).
 pub fn sync_peer_config(network: Network, start_height: u32, timeout: Duration) -> PeerConfig {
     let mut cfg = PeerConfig::new(network);
     cfg.user_agent = format!("/firodata:{}/", env!("CARGO_PKG_VERSION"));
@@ -114,15 +115,27 @@ pub fn sync_peer_config(network: Network, start_height: u32, timeout: Duration) 
     cfg
 }
 
-/// Connects to a single candidate full-node peer and returns `(PeerConnection, ConnectedPeerInfo)`.
-pub async fn connect_peer(
+/// Builds a bulk-sync [`PeerConfig`] for header and block downloads (`relay = false`,
+/// `send_headers = false`) so peers do not push unsolicited mempool `inv` or
+/// `sendheaders` tip announcements mid-IBD.
+pub fn bulk_sync_peer_config(network: Network, start_height: u32, timeout: Duration) -> PeerConfig {
+    let mut cfg = PeerConfig::new(network);
+    cfg.user_agent = format!("/firodata:{}/", env!("CARGO_PKG_VERSION"));
+    cfg.start_height = start_height as i32;
+    cfg.relay = false;
+    cfg.send_addrv2 = true;
+    cfg.send_headers = false;
+    cfg.timeout = timeout;
+    cfg
+}
+
+/// Connects to a single candidate full-node peer using `cfg` and returns
+/// `(PeerConnection, ConnectedPeerInfo)`.
+pub async fn connect_peer_with_config(
     addr: SocketAddr,
-    network: Network,
-    start_height: u32,
-    timeout: Duration,
+    cfg: &PeerConfig,
 ) -> Result<(PeerConnection, ConnectedPeerInfo)> {
-    let cfg = sync_peer_config(network, start_height, timeout);
-    let conn = PeerConnection::connect(addr, &cfg).await?;
+    let conn = PeerConnection::connect(addr, cfg).await?;
     let v = conn
         .peer_version()
         .ok_or_else(|| SyncError::Protocol("missing peer version after handshake".into()))?;
@@ -137,6 +150,17 @@ pub async fn connect_peer(
     Ok((conn, info))
 }
 
+/// Connects to a single candidate full-node peer and returns `(PeerConnection, ConnectedPeerInfo)`.
+pub async fn connect_peer(
+    addr: SocketAddr,
+    network: Network,
+    start_height: u32,
+    timeout: Duration,
+) -> Result<(PeerConnection, ConnectedPeerInfo)> {
+    let cfg = sync_peer_config(network, start_height, timeout);
+    connect_peer_with_config(addr, &cfg).await
+}
+
 /// Connects to the best available full-node peer from `candidates` (requiring `NODE_NETWORK`).
 pub async fn connect_best_full_node(
     candidates: &[SocketAddr],
@@ -148,16 +172,15 @@ pub async fn connect_best_full_node(
     connect_best_full_node_with_shutdown(candidates, network, start_height, timeout, &rx).await
 }
 
-/// Connects to the best available full-node peer from `candidates`, cancelling promptly if
-/// `shutdown` transitions to `true`.
-pub async fn connect_best_full_node_with_shutdown(
+/// Connects to the best available full-node peer from `candidates` using `cfg`, cancelling
+/// promptly if `shutdown` transitions to `true`.
+pub async fn connect_best_full_node_with_config_and_shutdown(
     candidates: &[SocketAddr],
-    network: Network,
-    start_height: u32,
-    timeout: Duration,
+    cfg: &PeerConfig,
     shutdown: &watch::Receiver<bool>,
 ) -> Result<(PeerConnection, ConnectedPeerInfo)> {
-    let dial_timeout = timeout.min(Duration::from_secs(5));
+    let mut dial_cfg = cfg.clone();
+    dial_cfg.timeout = cfg.timeout.min(Duration::from_secs(5));
     let mut stop_rx = shutdown.clone();
     for &addr in candidates {
         if *stop_rx.borrow_and_update() {
@@ -166,7 +189,7 @@ pub async fn connect_best_full_node_with_shutdown(
         let conn_res = tokio::select! {
             biased;
             () = crate::wait_for_shutdown(&mut stop_rx) => return Err(SyncError::Shutdown),
-            res = connect_peer(addr, network, start_height, dial_timeout) => res,
+            res = connect_peer_with_config(addr, &dial_cfg) => res,
         };
         match conn_res {
             Ok((conn, info)) if info.is_full_node() => {
@@ -188,4 +211,17 @@ pub async fn connect_best_full_node_with_shutdown(
         }
     }
     Err(SyncError::NoPeers)
+}
+
+/// Connects to the best available full-node peer from `candidates`, cancelling promptly if
+/// `shutdown` transitions to `true`.
+pub async fn connect_best_full_node_with_shutdown(
+    candidates: &[SocketAddr],
+    network: Network,
+    start_height: u32,
+    timeout: Duration,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<(PeerConnection, ConnectedPeerInfo)> {
+    let cfg = sync_peer_config(network, start_height, timeout);
+    connect_best_full_node_with_config_and_shutdown(candidates, &cfg, shutdown).await
 }

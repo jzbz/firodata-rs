@@ -18,7 +18,7 @@ use crate::SyncStatus;
 use crate::error::{Result, SyncError};
 use crate::live::LiveEvent;
 use crate::mempool::Mempool;
-use crate::peer_pool::connect_peer;
+use crate::peer_pool::{bulk_sync_peer_config, connect_peer_with_config};
 
 /// Number of verified header hashes prefetched at a time by [`LazyChunkQueue`].
 const HEADER_PREFETCH_WINDOW: u32 = 2_048;
@@ -869,10 +869,11 @@ async fn download_worker(
                 {
                     continue;
                 }
+                let worker_cfg = bulk_sync_peer_config(network, 0, dial_timeout);
                 let conn_res = tokio::select! {
                     biased;
                     () = crate::wait_for_shutdown(&mut stop_rx) => return Ok(()),
-                    res = connect_peer(addr, network, 0, dial_timeout) => res,
+                    res = connect_peer_with_config(addr, &worker_cfg) => res,
                 };
                 match conn_res {
                     Ok((c, info)) if info.is_full_node() => {

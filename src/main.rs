@@ -479,8 +479,7 @@ async fn main() {
             info!("firodata listening on http://{listen}/");
 
             let mut stop_rx = shutdown_rx.clone();
-            let mut force_rx = shutdown_rx.clone();
-            let mut server = std::pin::pin!(std::future::IntoFuture::into_future(
+            let server_fut = std::future::IntoFuture::into_future(
                 axum::serve(
                     listener,
                     app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -491,72 +490,24 @@ async fn main() {
                             break;
                         }
                     }
-                })
-            ));
-            let mut force_timer = std::pin::pin!(async move {
-                while !*force_rx.borrow_and_update() {
-                    if force_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(3)).await;
-            });
+                }),
+            );
+            let bg_task_failed = supervise_server_and_tasks(
+                server_fut,
+                bg_tasks,
+                &shutdown_tx,
+                &shutdown_rx,
+                Duration::from_secs(3),
+                BG_SHUTDOWN_TIMEOUT,
+            )
+            .await;
 
-            let mut bg_task_failed = false;
-            loop {
-                let shutdown_requested = *shutdown_rx.borrow();
-                tokio::select! {
-                    res = &mut server => {
-                        if let Err(e) = res {
-                            error!("HTTP server exited with error: {e}");
-                            bg_task_failed = true;
-                        }
-                        break;
-                    }
-                    () = &mut force_timer => {
-                        warn!("HTTP graceful shutdown timed out after 3s; forcing exit");
-                        break;
-                    }
-                    Some(joined) = bg_tasks.join_next(), if !bg_tasks.is_empty() && !shutdown_requested => {
-                        bg_task_failed = true;
-                        match joined {
-                            Ok(name) => error!("background task `{name}` exited unexpectedly; initiating shutdown"),
-                            Err(e) => error!("background task panicked ({e}); initiating shutdown"),
-                        }
-                        let _ = shutdown_tx.send(true);
-                    }
-                }
+            let drop_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while (Arc::strong_count(&store) > 1 || Arc::strong_count(&crawler_store) > 1)
+                && tokio::time::Instant::now() < drop_deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-
-            if !bg_tasks.is_empty() {
-                info!(
-                    "HTTP server stopped; waiting up to {}s for background tasks to finish...",
-                    BG_SHUTDOWN_TIMEOUT.as_secs()
-                );
-                let deadline = tokio::time::Instant::now() + BG_SHUTDOWN_TIMEOUT;
-                let mut timed_out = false;
-                while !bg_tasks.is_empty() {
-                    match tokio::time::timeout_at(deadline, bg_tasks.join_next()).await {
-                        Ok(Some(Err(e))) => {
-                            error!("background task panicked during shutdown: {e}");
-                            bg_task_failed = true;
-                        }
-                        Ok(Some(Ok(_))) => {}
-                        Ok(None) => break,
-                        Err(_) => {
-                            timed_out = true;
-                            break;
-                        }
-                    }
-                }
-                if timed_out {
-                    warn!(
-                        "one or more background tasks did not finish within {}s shutdown timeout",
-                        BG_SHUTDOWN_TIMEOUT.as_secs()
-                    );
-                }
-            }
-
             let clean_close =
                 Arc::strong_count(&store) == 1 && Arc::strong_count(&crawler_store) == 1;
             drop(crawler_store);
@@ -824,6 +775,117 @@ fn ensure_open_files_limit() {
 #[cfg(not(unix))]
 fn ensure_open_files_limit() {}
 
+/// Supervises the HTTP server and background tasks until shutdown completes, returning `true`
+/// if the HTTP server errored, a background task exited unexpectedly prior to shutdown, or
+/// any background task panicked.
+async fn supervise_server_and_tasks<F>(
+    server_fut: F,
+    mut bg_tasks: tokio::task::JoinSet<&'static str>,
+    shutdown_tx: &watch::Sender<bool>,
+    shutdown_rx: &watch::Receiver<bool>,
+    http_force_timeout: Duration,
+    bg_shutdown_timeout: Duration,
+) -> bool
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    let mut force_rx = shutdown_rx.clone();
+    let mut server = std::pin::pin!(server_fut);
+    let mut force_timer = std::pin::pin!(async move {
+        while !*force_rx.borrow_and_update() {
+            if force_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        tokio::time::sleep(http_force_timeout).await;
+    });
+
+    let mut bg_task_failed = false;
+    loop {
+        let shutdown_requested = *shutdown_rx.borrow();
+        tokio::select! {
+            res = &mut server => {
+                if let Err(e) = res {
+                    error!("HTTP server exited with error: {e}");
+                    bg_task_failed = true;
+                }
+                break;
+            }
+            () = &mut force_timer => {
+                warn!(
+                    "HTTP graceful shutdown timed out after {}s; forcing exit",
+                    http_force_timeout.as_secs()
+                );
+                break;
+            }
+            Some(joined) = bg_tasks.join_next(), if !bg_tasks.is_empty() && !shutdown_requested => {
+                let is_shutting_down = *shutdown_rx.borrow();
+                match joined {
+                    Ok(_) if is_shutting_down => {
+                        // A background task reacted to shutdown and exited cleanly before
+                        // the HTTP server finished draining.
+                    }
+                    Ok(name) => {
+                        bg_task_failed = true;
+                        error!("background task `{name}` exited unexpectedly; initiating shutdown");
+                        let _ = shutdown_tx.send(true);
+                    }
+                    Err(e) => {
+                        bg_task_failed = true;
+                        if is_shutting_down {
+                            error!("background task panicked during shutdown: {e}");
+                        } else {
+                            error!("background task panicked ({e}); initiating shutdown");
+                            let _ = shutdown_tx.send(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Ensure background tasks are notified if the HTTP server exited on its own.
+    shutdown_tx.send_if_modified(|v| {
+        if *v {
+            false
+        } else {
+            *v = true;
+            true
+        }
+    });
+
+    if !bg_tasks.is_empty() {
+        info!(
+            "HTTP server stopped; waiting up to {}s for background tasks to finish...",
+            bg_shutdown_timeout.as_secs()
+        );
+        let deadline = tokio::time::Instant::now() + bg_shutdown_timeout;
+        let mut timed_out = false;
+        while !bg_tasks.is_empty() {
+            match tokio::time::timeout_at(deadline, bg_tasks.join_next()).await {
+                Ok(Some(Err(e))) => {
+                    error!("background task panicked during shutdown: {e}");
+                    bg_task_failed = true;
+                }
+                Ok(Some(Ok(_))) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    timed_out = true;
+                    break;
+                }
+            }
+        }
+        if timed_out {
+            warn!(
+                "one or more background tasks did not finish within {}s shutdown timeout",
+                bg_shutdown_timeout.as_secs()
+            );
+        }
+    }
+
+    bg_task_failed
+}
+
 fn spawn_shutdown_handler(shutdown_tx: watch::Sender<bool>) {
     tokio::spawn(async move {
         #[cfg(unix)]
@@ -855,14 +917,21 @@ fn spawn_shutdown_handler(shutdown_tx: watch::Sender<bool>) {
     });
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use rustix::process::{Resource, getrlimit};
+    use std::time::Duration;
 
-    use super::ensure_open_files_limit;
+    use tokio::sync::watch;
 
+    use super::supervise_server_and_tasks;
+
+    #[cfg(unix)]
     #[test]
     fn ensure_open_files_limit_never_lowers_soft_limit() {
+        use rustix::process::{Resource, getrlimit};
+
+        use super::ensure_open_files_limit;
+
         let before = getrlimit(Resource::Nofile).current;
         ensure_open_files_limit();
         let after = getrlimit(Resource::Nofile).current;
@@ -872,6 +941,172 @@ mod tests {
                 "soft RLIMIT_NOFILE must not decrease (before={b}, after={a})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn supervise_graceful_shutdown_succeeds_when_bg_task_exits_before_server() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut bg_tasks: tokio::task::JoinSet<&'static str> = tokio::task::JoinSet::new();
+
+        let mut crawler_rx = shutdown_rx.clone();
+        bg_tasks.spawn(async move {
+            while !*crawler_rx.borrow_and_update() {
+                if crawler_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            "crawler"
+        });
+
+        let mut srv_rx = shutdown_rx.clone();
+        let server_fut = async move {
+            while !*srv_rx.borrow_and_update() {
+                if srv_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Ok(())
+        };
+
+        let trigger_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = trigger_tx.send(true);
+        });
+
+        let failed = supervise_server_and_tasks(
+            server_fut,
+            bg_tasks,
+            &shutdown_tx,
+            &shutdown_rx,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            !failed,
+            "graceful shutdown must exit 0 when a background task exits cleanly before HTTP stops"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervise_marks_failure_when_bg_task_exits_unexpectedly() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut bg_tasks: tokio::task::JoinSet<&'static str> = tokio::task::JoinSet::new();
+        bg_tasks.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            "crawler"
+        });
+
+        let mut srv_rx = shutdown_rx.clone();
+        let server_fut = async move {
+            while !*srv_rx.borrow_and_update() {
+                if srv_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        };
+
+        let failed = supervise_server_and_tasks(
+            server_fut,
+            bg_tasks,
+            &shutdown_tx,
+            &shutdown_rx,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(failed, "unexpected early background task exit must fail");
+        assert!(
+            *shutdown_rx.borrow(),
+            "unexpected task exit must trigger shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervise_marks_failure_when_bg_task_panics_during_shutdown() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut bg_tasks: tokio::task::JoinSet<&'static str> = tokio::task::JoinSet::new();
+
+        let mut task_rx = shutdown_rx.clone();
+        bg_tasks.spawn(async move {
+            while !*task_rx.borrow_and_update() {
+                if task_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            panic!("simulated shutdown panic");
+        });
+
+        let mut srv_rx = shutdown_rx.clone();
+        let server_fut = async move {
+            while !*srv_rx.borrow_and_update() {
+                if srv_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Ok(())
+        };
+
+        let trigger_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = trigger_tx.send(true);
+        });
+
+        let failed = supervise_server_and_tasks(
+            server_fut,
+            bg_tasks,
+            &shutdown_tx,
+            &shutdown_rx,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            failed,
+            "background task panic during shutdown must still exit non-zero"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervise_notifies_bg_tasks_when_server_exits_with_error() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut bg_tasks: tokio::task::JoinSet<&'static str> = tokio::task::JoinSet::new();
+
+        let mut task_rx = shutdown_rx.clone();
+        bg_tasks.spawn(async move {
+            while !*task_rx.borrow_and_update() {
+                if task_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            "sync_engine"
+        });
+
+        let server_fut = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Err(std::io::Error::other("simulated HTTP accept error"))
+        };
+
+        let failed = tokio::time::timeout(
+            Duration::from_secs(1),
+            supervise_server_and_tasks(
+                server_fut,
+                bg_tasks,
+                &shutdown_tx,
+                &shutdown_rx,
+                Duration::from_secs(2),
+                Duration::from_secs(10),
+            ),
+        )
+        .await
+        .expect("server error must signal background tasks promptly instead of timing out");
+        assert!(failed, "HTTP server error must exit non-zero");
+        assert!(*shutdown_rx.borrow());
     }
 }
 

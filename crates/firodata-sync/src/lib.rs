@@ -37,8 +37,10 @@ pub use live::{
 };
 pub use mempool::{Mempool, MempoolEntry, MempoolSnapshot, MempoolSummary};
 pub use peer_pool::{
-    ConnectedPeerInfo, connect_best_full_node, connect_best_full_node_with_shutdown, connect_peer,
-    discover_candidates, discover_candidates_with_shutdown,
+    ConnectedPeerInfo, bulk_sync_peer_config, connect_best_full_node,
+    connect_best_full_node_with_config_and_shutdown, connect_best_full_node_with_shutdown,
+    connect_peer, connect_peer_with_config, discover_candidates, discover_candidates_with_shutdown,
+    sync_peer_config,
 };
 
 pub(crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
@@ -185,14 +187,11 @@ impl SyncEngine {
         }
 
         let start_h = self.store.chain_summary()?.header_height.unwrap_or(0);
-        let (mut primary, peer_info) = connect_best_full_node_with_shutdown(
-            &candidates,
-            self.cfg.network,
-            start_h,
-            self.cfg.blocks.peer_timeout,
-            shutdown,
-        )
-        .await?;
+        let peer_cfg =
+            bulk_sync_peer_config(self.cfg.network, start_h, self.cfg.blocks.peer_timeout);
+        let (mut primary, peer_info) =
+            connect_best_full_node_with_config_and_shutdown(&candidates, &peer_cfg, shutdown)
+                .await?;
 
         self.update_status(|s| {
             s.candidate_peers = candidates.len();
@@ -1253,6 +1252,361 @@ mod tests {
             mnlist_reqs.load(Ordering::SeqCst),
             0,
             "idle sync_once must skip getmnlistd when mn_list_height and hash match tip"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_headers_ignores_unsolicited_disconnected_announcements_and_rejects_large_or_excessive()
+     {
+        use firo::p2p::{HeadersMessage, NetworkMessage, PeerConnection, ServiceFlags};
+        use firo::{Block, BlockHash, BlockHeader, HeaderPow, MerkleRoot, Network};
+        use tokio::net::TcpListener;
+
+        let network = Network::Regtest;
+        let genesis = Block::genesis(network);
+        let h1 = BlockHeader {
+            version: 2,
+            prev_blockhash: genesis.block_hash(),
+            merkle_root: MerkleRoot::ZERO,
+            time: genesis.header.time + 150,
+            bits: 0x207f_ffff,
+            pow: HeaderPow::Legacy { nonce: 1 },
+        };
+        let h2 = BlockHeader {
+            version: 2,
+            prev_blockhash: h1.block_hash(),
+            merkle_root: MerkleRoot::ZERO,
+            time: h1.time + 150,
+            bits: 0x207f_ffff,
+            pow: HeaderPow::Legacy { nonce: 2 },
+        };
+        let make_disconnected = |seed: u32, prev: BlockHash| BlockHeader {
+            version: 2,
+            prev_blockhash: prev,
+            merkle_root: MerkleRoot::ZERO,
+            time: genesis.header.time + 1_000 + seed,
+            bits: 0x207f_ffff,
+            pow: HeaderPow::Legacy { nonce: seed },
+        };
+
+        let verifier = PowVerifier::new();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+
+        // 1. Short unsolicited disconnected `Headers` pushes (e.g. BIP130 `sendheaders`
+        //    announcing new tip blocks during IBD) must be skipped so the actual `getheaders`
+        //    reply completes cleanly.
+        let dir_ok = tempdir().unwrap();
+        let store_ok = Arc::new(ChainStore::open(dir_ok.path(), network, 8 * 1024 * 1024).unwrap());
+        let listener_ok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ok = listener_ok.local_addr().unwrap();
+        let tip_push_1 = make_disconnected(1, BlockHash::from_bytes([0xaa; 32]));
+        let tip_push_2a = make_disconnected(2, BlockHash::from_bytes([0xbb; 32]));
+        let tip_push_2b = make_disconnected(3, tip_push_2a.block_hash());
+        tokio::spawn(async move {
+            let Ok((sock, _)) = listener_ok.accept().await else {
+                return;
+            };
+            let mut peer = PeerConnection::from_stream(sock, network, Duration::from_secs(5));
+            let Ok(NetworkMessage::Version(mut v)) = peer.recv().await else {
+                return;
+            };
+            v.services = ServiceFlags::NETWORK;
+            v.nonce = v.nonce.wrapping_add(1);
+            if peer.send(&NetworkMessage::Version(v)).await.is_err()
+                || peer.send(&NetworkMessage::Verack).await.is_err()
+            {
+                return;
+            }
+            let mut reqs = 0usize;
+            while let Ok(msg) = peer.recv().await {
+                if matches!(msg, NetworkMessage::GetHeaders(_)) {
+                    reqs += 1;
+                    if reqs == 1 {
+                        let _ = peer
+                            .send(&NetworkMessage::Headers(HeadersMessage {
+                                headers: vec![tip_push_1.clone()],
+                            }))
+                            .await;
+                        let _ = peer
+                            .send(&NetworkMessage::Headers(HeadersMessage {
+                                headers: vec![h1.clone(), h2.clone()],
+                            }))
+                            .await;
+                    } else {
+                        let _ = peer
+                            .send(&NetworkMessage::Headers(HeadersMessage {
+                                headers: vec![tip_push_2a.clone(), tip_push_2b.clone()],
+                            }))
+                            .await;
+                        let _ = peer
+                            .send(&NetworkMessage::Headers(HeadersMessage {
+                                headers: Vec::new(),
+                            }))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let (mut peer_ok, _) = connect_peer(addr_ok, network, 0, Duration::from_secs(3))
+            .await
+            .unwrap();
+        let report =
+            sync_headers_from_peer(&store_ok, &mut peer_ok, &verifier, u32::MAX, None, &stop_rx)
+                .await
+                .expect("short unsolicited tip announcements must be ignored");
+        assert_eq!(report.tip_height, 2);
+        assert_eq!(report.headers_added, 2);
+
+        // 2. A large (>8 headers) disconnected `Headers` batch must fail immediately rather than
+        //    waiting for the 60s reply deadline.
+        let dir_large = tempdir().unwrap();
+        let store_large =
+            Arc::new(ChainStore::open(dir_large.path(), network, 8 * 1024 * 1024).unwrap());
+        let listener_large = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_large = listener_large.local_addr().unwrap();
+        let mut large_batch = Vec::with_capacity(9);
+        let mut prev = BlockHash::from_bytes([0xcc; 32]);
+        for i in 0..9u32 {
+            let hdr = make_disconnected(10 + i, prev);
+            prev = hdr.block_hash();
+            large_batch.push(hdr);
+        }
+        tokio::spawn(async move {
+            let Ok((sock, _)) = listener_large.accept().await else {
+                return;
+            };
+            let mut peer = PeerConnection::from_stream(sock, network, Duration::from_secs(5));
+            let Ok(NetworkMessage::Version(mut v)) = peer.recv().await else {
+                return;
+            };
+            v.services = ServiceFlags::NETWORK;
+            v.nonce = v.nonce.wrapping_add(1);
+            if peer.send(&NetworkMessage::Version(v)).await.is_err()
+                || peer.send(&NetworkMessage::Verack).await.is_err()
+            {
+                return;
+            }
+            while let Ok(msg) = peer.recv().await {
+                if matches!(msg, NetworkMessage::GetHeaders(_)) {
+                    let _ = peer
+                        .send(&NetworkMessage::Headers(HeadersMessage {
+                            headers: large_batch.clone(),
+                        }))
+                        .await;
+                    break;
+                }
+            }
+        });
+
+        let (mut peer_large, _) = connect_peer(addr_large, network, 0, Duration::from_secs(3))
+            .await
+            .unwrap();
+        let err_large = tokio::time::timeout(
+            Duration::from_secs(2),
+            sync_headers_from_peer(
+                &store_large,
+                &mut peer_large,
+                &verifier,
+                u32::MAX,
+                None,
+                &stop_rx,
+            ),
+        )
+        .await
+        .expect("large disconnected batch must fail promptly")
+        .unwrap_err();
+        assert!(
+            err_large.to_string().contains("disconnected headers"),
+            "unexpected error: {err_large}"
+        );
+
+        // 3. Spamming >8 consecutive 1-header disconnected announcements must fail promptly.
+        let dir_spam = tempdir().unwrap();
+        let store_spam =
+            Arc::new(ChainStore::open(dir_spam.path(), network, 8 * 1024 * 1024).unwrap());
+        let listener_spam = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_spam = listener_spam.local_addr().unwrap();
+        let spam_hdr = make_disconnected(99, BlockHash::from_bytes([0xdd; 32]));
+        tokio::spawn(async move {
+            let Ok((sock, _)) = listener_spam.accept().await else {
+                return;
+            };
+            let mut peer = PeerConnection::from_stream(sock, network, Duration::from_secs(5));
+            let Ok(NetworkMessage::Version(mut v)) = peer.recv().await else {
+                return;
+            };
+            v.services = ServiceFlags::NETWORK;
+            v.nonce = v.nonce.wrapping_add(1);
+            if peer.send(&NetworkMessage::Version(v)).await.is_err()
+                || peer.send(&NetworkMessage::Verack).await.is_err()
+            {
+                return;
+            }
+            while let Ok(msg) = peer.recv().await {
+                if matches!(msg, NetworkMessage::GetHeaders(_)) {
+                    for _ in 0..9 {
+                        let _ = peer
+                            .send(&NetworkMessage::Headers(HeadersMessage {
+                                headers: vec![spam_hdr.clone()],
+                            }))
+                            .await;
+                    }
+                    break;
+                }
+            }
+        });
+
+        let (mut peer_spam, _) = connect_peer(addr_spam, network, 0, Duration::from_secs(3))
+            .await
+            .unwrap();
+        let err_spam = tokio::time::timeout(
+            Duration::from_secs(2),
+            sync_headers_from_peer(
+                &store_spam,
+                &mut peer_spam,
+                &verifier,
+                u32::MAX,
+                None,
+                &stop_rx,
+            ),
+        )
+        .await
+        .expect("excessive unsolicited header announcements must fail promptly")
+        .unwrap_err();
+        assert!(
+            err_spam.to_string().contains("disconnected headers"),
+            "unexpected error: {err_spam}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_once_bulk_peers_disable_tx_relay_and_do_not_send_sendheaders() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use firo::p2p::{HeadersMessage, NetworkMessage, PeerConnection, ServiceFlags};
+        use firo::primitives::block::compute_merkle_root;
+        use firo::{
+            Amount, Block, BlockHeader, HeaderPow, Network, OutPoint, ScriptBuf, Transaction, TxIn,
+            TxOut, TxType,
+        };
+        use tokio::net::TcpListener;
+
+        let dir = tempdir().unwrap();
+        let network = Network::Regtest;
+        let store = Arc::new(ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap());
+        let genesis = Block::genesis(network);
+        let mut sig1 = ScriptBuf::new();
+        sig1.push_int(1);
+        let cb1 = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, sig1)],
+            outputs: vec![TxOut::new(Amount::from_sat(50_0000_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let (mr1, _) = compute_merkle_root(&[cb1.txid()]);
+        let blk1 = Block {
+            header: BlockHeader {
+                version: 2,
+                prev_blockhash: genesis.block_hash(),
+                merkle_root: mr1,
+                time: genesis.header.time + 150,
+                bits: 0x207f_ffff,
+                pow: HeaderPow::Legacy { nonce: 1 },
+            },
+            transactions: vec![cb1],
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let saw_sendheaders = Arc::new(AtomicBool::new(false));
+        let saw_relay_enabled = Arc::new(AtomicBool::new(false));
+        let conn_count = Arc::new(AtomicUsize::new(0));
+
+        let saw_sh_bg = Arc::clone(&saw_sendheaders);
+        let saw_relay_bg = Arc::clone(&saw_relay_enabled);
+        let conn_count_bg = Arc::clone(&conn_count);
+        let blk1_clone = blk1.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let saw_sh = Arc::clone(&saw_sh_bg);
+                let saw_relay = Arc::clone(&saw_relay_bg);
+                let count = Arc::clone(&conn_count_bg);
+                let b1 = blk1_clone.clone();
+                tokio::spawn(async move {
+                    let mut peer =
+                        PeerConnection::from_stream(sock, network, Duration::from_secs(5));
+                    let Ok(NetworkMessage::Version(mut v)) = peer.recv().await else {
+                        return;
+                    };
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if v.relay {
+                        saw_relay.store(true, Ordering::SeqCst);
+                    }
+                    v.services = ServiceFlags::NETWORK;
+                    v.nonce = v.nonce.wrapping_add(1);
+                    if peer.send(&NetworkMessage::Version(v)).await.is_err()
+                        || peer.send(&NetworkMessage::Verack).await.is_err()
+                    {
+                        return;
+                    }
+                    let mut sent_headers = false;
+                    while let Ok(msg) = peer.recv().await {
+                        match msg {
+                            NetworkMessage::SendHeaders => {
+                                saw_sh.store(true, Ordering::SeqCst);
+                            }
+                            NetworkMessage::GetHeaders(_) => {
+                                let headers = if sent_headers {
+                                    Vec::new()
+                                } else {
+                                    sent_headers = true;
+                                    vec![b1.header.clone()]
+                                };
+                                let _ = peer
+                                    .send(&NetworkMessage::Headers(HeadersMessage { headers }))
+                                    .await;
+                            }
+                            NetworkMessage::GetData(items) => {
+                                for item in items {
+                                    if item.hash.as_bytes() == b1.block_hash().as_bytes() {
+                                        let _ = peer.send(&NetworkMessage::Block(b1.clone())).await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut cfg = SyncConfig::for_network(network);
+        cfg.connect_peers = vec![peer_addr];
+        cfg.blocks.workers = 1;
+        cfg.blocks.peer_timeout = Duration::from_secs(3);
+
+        let (engine, _status) = SyncEngine::new(Arc::clone(&store), cfg);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let snap = engine.sync_once(&stop_rx).await.unwrap();
+        server.abort();
+
+        assert_eq!(snap.header_height, 1);
+        assert_eq!(snap.indexed_height, 1);
+        assert!(
+            conn_count.load(Ordering::SeqCst) >= 2,
+            "expected both primary header-sync and block-worker connections"
+        );
+        assert!(
+            !saw_sendheaders.load(Ordering::SeqCst),
+            "bulk header/block sync connections must not request sendheaders"
+        );
+        assert!(
+            !saw_relay_enabled.load(Ordering::SeqCst),
+            "bulk header/block sync connections must set relay=false"
         );
     }
 }
