@@ -33,7 +33,7 @@ similar_names = "allow"
 return_self_not_must_use = "allow"
 
 [workspace.dependencies]
-firo = { git = "https://github.com/jzbz/firo-rs", rev = "b10d9abd92e2d5d4c35dbbf94f681b2f6bdca321", default-features = false, features = ["std", "crypto", "pow", "spark", "evo", "p2p", "serde"] }
+firo = { git = "https://github.com/jzbz/firo-rs", rev = "069cf8811add381b0b412afe322676f58a65893d", default-features = false, features = ["std", "crypto", "pow", "spark", "evo", "p2p", "serde"] }
 firodata-db = { path = "crates/firodata-db" }
 firodata-sync = { path = "crates/firodata-sync" }
 firodata-crawler = { path = "crates/firodata-crawler" }
