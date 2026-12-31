@@ -200,9 +200,9 @@ pub(crate) fn open_redb_with_repair_log(
 
 #[cfg(test)]
 mod tests {
-    use firo::primitives::block::compute_merkle_root;
-    use firo::primitives::transaction::{OutPoint, TxIn, TxOut};
-    use firo::{
+    use firo_rs::primitives::block::compute_merkle_root;
+    use firo_rs::primitives::transaction::{OutPoint, TxIn, TxOut};
+    use firo_rs::{
         Amount, Block, BlockHeader, HeaderPow, Network, PubkeyHash, ScriptBuf, Transaction,
         TransparentAddress, TxType,
     };
@@ -328,9 +328,9 @@ mod tests {
     fn spark_spend_trailing_spark_name_indexed_and_rolled_back() {
         use std::collections::BTreeMap;
 
-        use firo::Uint256;
-        use firo::primitives::encoding::Encodable;
-        use firo::spark::{
+        use firo_rs::Uint256;
+        use firo_rs::primitives::encoding::Encodable;
+        use firo_rs::spark::{
             BpPlusProof, ChaumProofV1, ChaumProofV2, SchnorrProof, SparkNameOperation,
             SparkNameTxData, SpendTransaction, SpendTransactionVersion,
         };
@@ -368,7 +368,7 @@ mod tests {
             spark_address: "sm1exampleaddress".to_string(),
             address_ownership_proof: vec![1, 2, 3],
             validity_blocks: 105_120,
-            additional_info: "https://data.firo.one".to_string(),
+            additional_info: b"https://data.firo.one".to_vec(),
             hash_failsafe: 0,
             operation: SparkNameOperation::Register,
             old_spark_address: String::new(),
@@ -396,7 +396,7 @@ mod tests {
         let cb1 = make_coinbase(1, alice.script_pubkey(), 50_0000_0000);
         let blk1 = make_block(&genesis, 1_750_000_000, vec![cb1, spark_name_tx]);
 
-        // Unregister in block 2.
+        // Firo Core unconditionally rejects SparkNameOperation::Unregister.
         let unreg = SparkNameTxData {
             version: SparkNameTxData::CURRENT_VERSION,
             inputs_hash: Uint256::from_bytes([0xbb; 32]),
@@ -404,16 +404,43 @@ mod tests {
             spark_address: "sm1exampleaddress".to_string(),
             address_ownership_proof: vec![4, 5, 6],
             validity_blocks: 1,
-            additional_info: String::new(),
+            additional_info: Vec::new(),
             hash_failsafe: 0,
             operation: SparkNameOperation::Unregister,
             old_spark_address: String::new(),
             transfer_ownership_proof: Vec::new(),
         };
+        let mut unreg_payload = Vec::new();
+        base_spend.encode_payload(&mut unreg_payload).unwrap();
+        unreg.consensus_encode(&mut unreg_payload).unwrap();
+        let unreg_tx = Transaction {
+            version: 3,
+            tx_type: TxType::Spark,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new())],
+            outputs: Vec::new(),
+            lock_time: 0,
+            extra_payload: unreg_payload,
+        };
+        assert_eq!(extract_spark_name_data(&unreg_tx), None);
+
+        // Transfer in block 2.
+        let transfer = SparkNameTxData {
+            version: SparkNameTxData::CURRENT_VERSION,
+            inputs_hash: Uint256::from_bytes([0xcc; 32]),
+            name: "firoone".to_string(),
+            spark_address: "sm1newowneraddress".to_string(),
+            address_ownership_proof: vec![4, 5, 6],
+            validity_blocks: 1_000,
+            additional_info: b"transferred".to_vec(),
+            hash_failsafe: 0,
+            operation: SparkNameOperation::Transfer,
+            old_spark_address: "sm1exampleaddress".to_string(),
+            transfer_ownership_proof: vec![7, 8, 9],
+        };
         let mut payload2 = Vec::new();
         base_spend.encode_payload(&mut payload2).unwrap();
-        unreg.consensus_encode(&mut payload2).unwrap();
-        let unreg_tx = Transaction {
+        transfer.consensus_encode(&mut payload2).unwrap();
+        let transfer_tx = Transaction {
             version: 3,
             tx_type: TxType::Spark,
             inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new())],
@@ -421,8 +448,9 @@ mod tests {
             lock_time: 0,
             extra_payload: payload2,
         };
+        let transfer_txid = transfer_tx.txid();
         let cb2 = make_coinbase(2, alice.script_pubkey(), 50_0000_0000);
-        let blk2 = make_block(&blk1, 1_750_000_150, vec![cb2, unreg_tx]);
+        let blk2 = make_block(&blk1, 1_750_000_150, vec![cb2, transfer_tx]);
 
         store
             .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
@@ -437,16 +465,23 @@ mod tests {
         assert_eq!(names[0].expires_height, 105_121);
 
         store.connect_blocks_batch(&[(2, &blk2)]).unwrap();
-        let after_unreg = store.list_spark_names(10).unwrap();
-        assert_eq!(after_unreg.len(), 1);
-        assert!(!after_unreg[0].active);
+        let after_transfer = store.list_spark_names(10).unwrap();
+        assert_eq!(after_transfer.len(), 1);
+        assert!(after_transfer[0].active);
+        assert_eq!(after_transfer[0].spark_address, "sm1newowneraddress");
+        assert_eq!(after_transfer[0].txid, transfer_txid.to_bytes());
+        assert_eq!(after_transfer[0].updated_height, 2);
+        assert_eq!(after_transfer[0].expires_height, 106_121);
 
-        // Rolling back block 2 restores the active registration from block 1.
+        // Rolling back block 2 restores the original registration from block 1.
         store.rollback_to_height(1).unwrap();
         let after_reorg = store.list_spark_names(10).unwrap();
         assert_eq!(after_reorg.len(), 1);
         assert!(after_reorg[0].active);
+        assert_eq!(after_reorg[0].spark_address, "sm1exampleaddress");
         assert_eq!(after_reorg[0].txid, spark_txid.to_bytes());
+        assert_eq!(after_reorg[0].updated_height, 1);
+        assert_eq!(after_reorg[0].expires_height, 105_121);
     }
 
     #[test]
@@ -738,10 +773,10 @@ mod tests {
     fn batch_connect_and_rollback_match_single_block_indexing_byte_for_byte() {
         use std::collections::BTreeMap;
 
-        use firo::Uint256;
-        use firo::primitives::encoding::Encodable;
-        use firo::primitives::script::Opcode;
-        use firo::spark::{
+        use firo_rs::Uint256;
+        use firo_rs::primitives::encoding::Encodable;
+        use firo_rs::primitives::script::Opcode;
+        use firo_rs::spark::{
             BpPlusProof, ChaumProofV1, ChaumProofV2, SchnorrProof, SparkNameOperation,
             SparkNameTxData, SpendTransaction, SpendTransactionVersion,
         };
@@ -823,7 +858,7 @@ mod tests {
                     spark_address: "sm1exampleaddress".to_string(),
                     address_ownership_proof: vec![1, 2, 3],
                     validity_blocks: validity,
-                    additional_info: info.to_string(),
+                    additional_info: info.as_bytes().to_vec(),
                     hash_failsafe: 0,
                     operation: op,
                     old_spark_address: String::new(),
@@ -968,10 +1003,10 @@ mod tests {
 
     #[test]
     fn batch_utxos_spark_name_point_lookup_quorum_cache_and_mn_hash_invalidation() {
-        use firo::evo::{DynBitSet, FinalCommitment, LlmqType, SimplifiedMnList};
-        use firo::primitives::encoding::Encodable;
-        use firo::spark::{SparkNameOperation, SparkNameTxData};
-        use firo::{BlockHash, Uint256};
+        use firo_rs::evo::{DynBitSet, FinalCommitment, LlmqType, SimplifiedMnList};
+        use firo_rs::primitives::encoding::Encodable;
+        use firo_rs::spark::{SparkNameOperation, SparkNameTxData};
+        use firo_rs::{BlockHash, Uint256};
 
         let dir = tempdir().unwrap();
         let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
@@ -987,7 +1022,7 @@ mod tests {
             spark_address: "sm1exampleaddress".to_string(),
             address_ownership_proof: vec![1, 2, 3],
             validity_blocks: 1000,
-            additional_info: String::new(),
+            additional_info: Vec::new(),
             hash_failsafe: 0,
             operation: SparkNameOperation::Register,
             old_spark_address: String::new(),
@@ -1012,7 +1047,7 @@ mod tests {
         assert!(store.write_generation() > gen0);
 
         // Batch UTXO lookup.
-        let missing_txid = firo::Txid::from_bytes([0xfe; 32]);
+        let missing_txid = firo_rs::Txid::from_bytes([0xfe; 32]);
         let utxos = store
             .get_utxos_batch(&[(cb1_txid, 0), (missing_txid, 0)])
             .unwrap();
@@ -1030,8 +1065,8 @@ mod tests {
             version: FinalCommitment::CURRENT_VERSION,
             llmq_type: LlmqType::Llmq5_60,
             quorum_hash: BlockHash::from_bytes([0x11; 32]),
-            signers: DynBitSet(vec![true; 5]),
-            valid_members: DynBitSet(vec![true; 5]),
+            signers: DynBitSet::new(vec![true; 5]),
+            valid_members: DynBitSet::new(vec![true; 5]),
             quorum_public_key: [0x22; 48],
             quorum_vvec_hash: Uint256::from_bytes([0x33; 32]),
             quorum_sig: [0x44; 96],
@@ -1202,7 +1237,7 @@ mod tests {
         for (h, hdr) in &expected_headers {
             assert_eq!(
                 reopened
-                    .get_header_height_by_hash(&firo::BlockHash::from_bytes(hdr.hash))
+                    .get_header_height_by_hash(&firo_rs::BlockHash::from_bytes(hdr.hash))
                     .unwrap(),
                 Some(*h)
             );
@@ -1488,10 +1523,14 @@ mod tests {
 
         // No-op misses must not open durable commits or sync blobs.
         let gen0 = store.write_generation();
-        assert!(!store.mark_chainlocked(999, &firo::BlockHash::ZERO).unwrap());
         assert!(
             !store
-                .mark_tx_islocked(&firo::Txid::from_bytes([0xee; 32]))
+                .mark_chainlocked(999, &firo_rs::BlockHash::ZERO)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .mark_tx_islocked(&firo_rs::Txid::from_bytes([0xee; 32]))
                 .unwrap()
         );
         assert_eq!(store.blob_sync_count(), 0);
@@ -1518,9 +1557,9 @@ mod tests {
 
     #[test]
     fn backfill_spark_names_is_idempotent_and_expiry_boundary_is_strict() {
-        use firo::Uint256;
-        use firo::primitives::encoding::Encodable;
-        use firo::spark::{SparkNameOperation, SparkNameTxData};
+        use firo_rs::Uint256;
+        use firo_rs::primitives::encoding::Encodable;
+        use firo_rs::spark::{SparkNameOperation, SparkNameTxData};
 
         let dir = tempdir().unwrap();
         let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
@@ -1534,7 +1573,7 @@ mod tests {
             spark_address: "sm1alice".to_string(),
             address_ownership_proof: vec![1, 2, 3],
             validity_blocks: 100,
-            additional_info: String::new(),
+            additional_info: Vec::new(),
             hash_failsafe: 0,
             operation: SparkNameOperation::Register,
             old_spark_address: String::new(),
@@ -1573,11 +1612,11 @@ mod tests {
 
     #[test]
     fn rollback_clears_masternodes_quorums_and_batch_lookups_match_single() {
-        use firo::evo::{
+        use firo_rs::evo::{
             DynBitSet, FinalCommitment, LlmqType, ServiceAddr, SimplifiedMnList,
             SimplifiedMnListEntry,
         };
-        use firo::{BlockHash, Txid, Uint256};
+        use firo_rs::{BlockHash, Txid, Uint256};
 
         let dir = tempdir().unwrap();
         let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
@@ -1608,7 +1647,7 @@ mod tests {
             .unwrap();
 
         // Batch tx_loc lookup matches single lookups.
-        let missing = firo::Txid::from_bytes([0xfe; 32]);
+        let missing = firo_rs::Txid::from_bytes([0xfe; 32]);
         let locs = store
             .get_tx_locs_batch(&[cb1_txid, spend_txid, missing])
             .unwrap();
@@ -1640,8 +1679,8 @@ mod tests {
             version: FinalCommitment::CURRENT_VERSION,
             llmq_type: LlmqType::Llmq5_60,
             quorum_hash: BlockHash::from_bytes([0x55; 32]),
-            signers: DynBitSet(vec![true; 5]),
-            valid_members: DynBitSet(vec![true; 5]),
+            signers: DynBitSet::new(vec![true; 5]),
+            valid_members: DynBitSet::new(vec![true; 5]),
             quorum_public_key: [0x66; 48],
             quorum_vvec_hash: Uint256::from_bytes([0x77; 32]),
             quorum_sig: [0x88; 96],

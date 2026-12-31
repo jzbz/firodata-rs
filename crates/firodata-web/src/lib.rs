@@ -141,7 +141,7 @@ mod tests {
     use arc_swap::ArcSwap;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    use firo::{Block, Network};
+    use firo_rs::{Block, Network};
     use firodata_crawler::NetworkSnapshot;
     use firodata_db::ChainStore;
     use firodata_sync::{Mempool, SyncStatus, TxBroadcaster};
@@ -287,9 +287,9 @@ mod tests {
 
     #[tokio::test]
     async fn map_nodes_and_spark_names_format_thousands_with_commas() {
-        use firo::primitives::encoding::Encodable;
-        use firo::spark::{SparkNameOperation, SparkNameTxData};
-        use firo::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, TxType, Uint256};
+        use firo_rs::primitives::encoding::Encodable;
+        use firo_rs::spark::{SparkNameOperation, SparkNameTxData};
+        use firo_rs::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, TxType, Uint256};
         use firodata_crawler::{NetworkNode, NetworkSummary, RankedCount};
 
         let dir = tempdir().unwrap();
@@ -304,7 +304,7 @@ mod tests {
             spark_address: "sm1exampleaddress".to_string(),
             address_ownership_proof: vec![1, 2, 3],
             validity_blocks: 105_120,
-            additional_info: String::new(),
+            additional_info: Vec::new(),
             hash_failsafe: 0,
             operation: SparkNameOperation::Register,
             old_spark_address: String::new(),
@@ -667,9 +667,9 @@ mod tests {
 
     #[tokio::test]
     async fn download_csv_enforces_dedicated_rate_limit_and_handles_multi_tx_blocks() {
-        use firo::primitives::block::compute_merkle_root;
-        use firo::primitives::transaction::{OutPoint, TxIn, TxOut};
-        use firo::{
+        use firo_rs::primitives::block::compute_merkle_root;
+        use firo_rs::primitives::transaction::{OutPoint, TxIn, TxOut};
+        use firo_rs::{
             Amount, BlockHeader, HeaderPow, PubkeyHash, ScriptBuf, Transaction, TransparentAddress,
             TxType,
         };
@@ -771,9 +771,9 @@ mod tests {
 
     #[tokio::test]
     async fn spark_names_letter_filter_supports_hash_and_alphabet() {
-        use firo::primitives::encoding::Encodable;
-        use firo::spark::{SparkNameOperation, SparkNameTxData};
-        use firo::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, TxType, Uint256};
+        use firo_rs::primitives::encoding::Encodable;
+        use firo_rs::spark::{SparkNameOperation, SparkNameTxData};
+        use firo_rs::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, TxType, Uint256};
 
         let dir = tempdir().unwrap();
         let store =
@@ -798,7 +798,7 @@ mod tests {
                 spark_address: format!("sm1{alias}"),
                 address_ownership_proof: vec![1, 2, 3],
                 validity_blocks: 105_120,
-                additional_info: String::new(),
+                additional_info: Vec::new(),
                 hash_failsafe: 0,
                 operation: SparkNameOperation::Register,
                 old_spark_address: String::new(),
@@ -1127,9 +1127,9 @@ mod tests {
 
     #[tokio::test]
     async fn pager_links_percent_encode_filters_and_caches_invalidate_on_updates() {
-        use firo::primitives::encoding::Encodable;
-        use firo::spark::{SparkNameOperation, SparkNameTxData};
-        use firo::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, TxType, Uint256};
+        use firo_rs::primitives::encoding::Encodable;
+        use firo_rs::spark::{SparkNameOperation, SparkNameTxData};
+        use firo_rs::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, TxType, Uint256};
         use firodata_crawler::{NetworkNode, NetworkSummary};
 
         let dir = tempdir().unwrap();
@@ -1154,7 +1154,7 @@ mod tests {
                 spark_address: format!("sm1alias{i:02}"),
                 address_ownership_proof: vec![1, 2, 3],
                 validity_blocks: 105_120,
-                additional_info: String::new(),
+                additional_info: Vec::new(),
                 hash_failsafe: 0,
                 operation: SparkNameOperation::Register,
                 old_spark_address: String::new(),
@@ -1393,14 +1393,14 @@ mod tests {
             version: 2,
             tx_type: TxType::Normal,
             inputs: vec![TxIn::new(
-                OutPoint::new(firo::Txid::from_bytes([0x11; 32]), 0),
+                OutPoint::new(firo_rs::Txid::from_bytes([0x11; 32]), 0),
                 ScriptBuf::from_bytes(vec![0xaa; 1_100_000]),
             )],
             outputs: vec![TxOut::new(Amount::from_sat(1_000), ScriptBuf::new())],
             lock_time: 0,
             extra_payload: Vec::new(),
         };
-        let big_hex = hex::encode(firo::primitives::encoding::serialize(&big_tx));
+        let big_hex = hex::encode(firo_rs::primitives::encoding::serialize(&big_tx));
         assert!(
             big_hex.len() > 2 * 1024 * 1024,
             "encoded hex payload must exceed Axum's 2 MiB default body limit"
@@ -1660,11 +1660,11 @@ mod tests {
 
     #[tokio::test]
     async fn tools_csv_assets_and_spark_expiry_regression_checks() {
-        use firo::primitives::block::compute_merkle_root;
-        use firo::primitives::encoding::{Encodable, serialize};
-        use firo::primitives::transaction::{OutPoint, TxIn, TxOut};
-        use firo::spark::{SparkNameOperation, SparkNameTxData};
-        use firo::{
+        use firo_rs::primitives::block::compute_merkle_root;
+        use firo_rs::primitives::encoding::{Encodable, serialize};
+        use firo_rs::primitives::transaction::{OutPoint, TxIn, TxOut};
+        use firo_rs::spark::{SparkNameOperation, SparkNameTxData};
+        use firo_rs::{
             Amount, BlockHeader, HeaderPow, PubkeyHash, ScriptBuf, Transaction, TransparentAddress,
             TxType, Uint256,
         };
@@ -1695,7 +1695,7 @@ mod tests {
             spark_address: "sm1boundary".to_string(),
             address_ownership_proof: vec![1, 2, 3],
             validity_blocks: 1, // expires_height = 1 + 1 = 2
-            additional_info: String::new(),
+            additional_info: Vec::new(),
             hash_failsafe: 0,
             operation: SparkNameOperation::Register,
             old_spark_address: String::new(),
@@ -1923,7 +1923,7 @@ mod tests {
             version: 2,
             tx_type: TxType::Normal,
             inputs: vec![TxIn::new(
-                OutPoint::new(firo::Txid::from_bytes([0x33; 32]), 0),
+                OutPoint::new(firo_rs::Txid::from_bytes([0x33; 32]), 0),
                 ScriptBuf::new(),
             )],
             outputs: (0..2_050)

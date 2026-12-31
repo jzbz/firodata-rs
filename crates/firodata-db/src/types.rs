@@ -1,7 +1,7 @@
 //! Compact binary records persisted in `chain.redb` and `crawler.redb`.
 
-use firo::primitives::script::Opcode;
-use firo::{
+use firo_rs::primitives::script::Opcode;
+use firo_rs::{
     BlockHeader, HeaderPow, Network, PubkeyHash, ScriptBuf, ScriptHash, TransparentAddress,
     TransparentAddressKind,
 };
@@ -252,7 +252,7 @@ impl AddrKey {
             None
         };
         pubkey.map(|pk| {
-            let h = firo::Hash160::hash(pk);
+            let h = firo_rs::Hash160::hash(pk);
             let mut raw = [0u8; 21];
             raw[0] = Self::KIND_P2PKH;
             raw[1..].copy_from_slice(h.as_bytes());

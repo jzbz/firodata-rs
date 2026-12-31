@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use firo::p2p::{Inventory, NetworkMessage};
-use firo::{Block, BlockHash, Network, Txid};
+use firo_rs::p2p::{Inventory, NetworkMessage};
+use firo_rs::{Block, BlockHash, Network, Txid};
 use firodata_db::{ChainStore, ChainSummary, PreparedBlob, PreparedBlock};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
@@ -792,9 +792,9 @@ fn prepare_downloaded_block(
     let txid_objs: Vec<Txid> = blk
         .transactions
         .iter()
-        .map(firo::Transaction::txid)
+        .map(firo_rs::Transaction::txid)
         .collect();
-    let (merkle, mutated) = firo::primitives::block::compute_merkle_root(&txid_objs);
+    let (merkle, mutated) = firo_rs::primitives::block::compute_merkle_root(&txid_objs);
     if mutated || merkle != blk.header.merkle_root {
         return Err(SyncError::InvalidMerkleRoot { height });
     }
@@ -1139,10 +1139,10 @@ async fn download_worker(
 mod tests {
     use std::sync::atomic::AtomicBool;
 
-    use firo::p2p::{PeerConnection, ServiceFlags};
-    use firo::primitives::block::compute_merkle_root;
-    use firo::primitives::transaction::{OutPoint, TxIn, TxOut};
-    use firo::{Amount, BlockHeader, HeaderPow, ScriptBuf, Transaction, TxType};
+    use firo_rs::p2p::{PeerConnection, ServiceFlags};
+    use firo_rs::primitives::block::compute_merkle_root;
+    use firo_rs::primitives::transaction::{OutPoint, TxIn, TxOut};
+    use firo_rs::{Amount, BlockHeader, HeaderPow, ScriptBuf, Transaction, TxType};
     use firodata_db::{HeaderMeta, PowEra};
     use tempfile::tempdir;
     use tokio::net::TcpListener;

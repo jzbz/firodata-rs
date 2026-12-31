@@ -13,12 +13,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use firo::evo::{CbTx, SimplifiedMnList};
-use firo::hashes::Sha256dEngine;
-use firo::p2p::{NetworkMessage, PeerConnection};
-use firo::primitives::block::compute_merkle_root;
-use firo::primitives::encoding::{Encodable, deserialize};
-use firo::{BlockHash, Network, TxType, Txid};
+use firo_rs::evo::{CbTx, SimplifiedMnList};
+use firo_rs::hashes::Sha256dEngine;
+use firo_rs::p2p::{NetworkMessage, PeerConnection};
+use firo_rs::primitives::block::compute_merkle_root;
+use firo_rs::primitives::encoding::{Encodable, deserialize};
+use firo_rs::{BlockHash, Network, TxType, Txid};
 use firodata_db::ChainStore;
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
@@ -508,12 +508,12 @@ async fn sync_masternode_list_with_shutdown(
 
 #[cfg(test)]
 mod tests {
-    use firo::evo::{CbTx, DynBitSet, FinalCommitment, LlmqType, MnListDiff, PartialMerkleTree};
-    use firo::hashes::Sha256dEngine;
-    use firo::primitives::block::compute_merkle_root;
-    use firo::primitives::encoding::Encodable;
-    use firo::primitives::transaction::{OutPoint, TxIn, TxOut};
-    use firo::{
+    use firo_rs::evo::{CbTx, DynBitSet, FinalCommitment, LlmqType, MnListDiff, PartialMerkleTree};
+    use firo_rs::hashes::Sha256dEngine;
+    use firo_rs::primitives::block::compute_merkle_root;
+    use firo_rs::primitives::encoding::Encodable;
+    use firo_rs::primitives::transaction::{OutPoint, TxIn, TxOut};
+    use firo_rs::{
         Amount, Block, BlockHeader, HeaderPow, MerkleRoot, ScriptBuf, Transaction, TxType, Txid,
         Uint256,
     };
@@ -527,8 +527,8 @@ mod tests {
             version: FinalCommitment::CURRENT_VERSION,
             llmq_type,
             quorum_hash: BlockHash::from_bytes([seed; 32]),
-            signers: DynBitSet(vec![true; 5]),
-            valid_members: DynBitSet(vec![true; 5]),
+            signers: DynBitSet::new(vec![true; 5]),
+            valid_members: DynBitSet::new(vec![true; 5]),
             quorum_public_key: [seed; 48],
             quorum_vvec_hash: Uint256::from_bytes([seed; 32]),
             quorum_sig: [seed; 96],
@@ -706,7 +706,7 @@ mod tests {
             version: 3,
             tx_type: TxType::Coinbase,
             inputs: vec![TxIn::new(
-                OutPoint::new(firo::Txid::from_bytes([0xaa; 32]), 0),
+                OutPoint::new(firo_rs::Txid::from_bytes([0xaa; 32]), 0),
                 ScriptBuf::new(),
             )],
             outputs: vec![TxOut::new(Amount::from_sat(1_000), ScriptBuf::new())],
@@ -812,7 +812,7 @@ mod tests {
 
     #[tokio::test]
     async fn sync_engine_evicts_confirmed_transactions_from_mempool() {
-        use firo::p2p::{HeadersMessage, ServiceFlags};
+        use firo_rs::p2p::{HeadersMessage, ServiceFlags};
 
         let dir = tempdir().unwrap();
         let store =
@@ -967,7 +967,7 @@ mod tests {
     async fn sync_engine_emits_new_block_events_and_wakes_on_tip_notify() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        use firo::p2p::{HeadersMessage, ServiceFlags};
+        use firo_rs::p2p::{HeadersMessage, ServiceFlags};
 
         let dir = tempdir().unwrap();
         let store =
@@ -1137,7 +1137,7 @@ mod tests {
     async fn sync_once_skips_mnlist_when_tip_hash_is_unchanged() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use firo::p2p::{HeadersMessage, ServiceFlags};
+        use firo_rs::p2p::{HeadersMessage, ServiceFlags};
 
         let dir = tempdir().unwrap();
         let store =
@@ -1258,8 +1258,8 @@ mod tests {
     #[tokio::test]
     async fn sync_headers_ignores_unsolicited_disconnected_announcements_and_rejects_large_or_excessive()
      {
-        use firo::p2p::{HeadersMessage, NetworkMessage, PeerConnection, ServiceFlags};
-        use firo::{Block, BlockHash, BlockHeader, HeaderPow, MerkleRoot, Network};
+        use firo_rs::p2p::{HeadersMessage, NetworkMessage, PeerConnection, ServiceFlags};
+        use firo_rs::{Block, BlockHash, BlockHeader, HeaderPow, MerkleRoot, Network};
         use tokio::net::TcpListener;
 
         let network = Network::Regtest;
@@ -1485,9 +1485,9 @@ mod tests {
     async fn sync_once_bulk_peers_disable_tx_relay_and_do_not_send_sendheaders() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-        use firo::p2p::{HeadersMessage, NetworkMessage, PeerConnection, ServiceFlags};
-        use firo::primitives::block::compute_merkle_root;
-        use firo::{
+        use firo_rs::p2p::{HeadersMessage, NetworkMessage, PeerConnection, ServiceFlags};
+        use firo_rs::primitives::block::compute_merkle_root;
+        use firo_rs::{
             Amount, Block, BlockHeader, HeaderPow, Network, OutPoint, ScriptBuf, Transaction, TxIn,
             TxOut, TxType,
         };

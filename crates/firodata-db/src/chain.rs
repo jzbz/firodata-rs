@@ -11,13 +11,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
 
-use firo::evo::{FinalCommitment, SimplifiedMnList};
-use firo::primitives::encoding::Decodable;
-use firo::spark::{
+use firo_rs::evo::{FinalCommitment, SimplifiedMnList};
+use firo_rs::primitives::encoding::Decodable;
+use firo_rs::spark::{
     Params as SparkParams, SparkNameOperation, SparkNameTxData, SpendTransaction,
     SpendTransactionVersion,
 };
-use firo::{Block, BlockHash, HeaderPow, Network, Transaction, TxType, Txid};
+use firo_rs::{Block, BlockHash, HeaderPow, Network, Transaction, TxType, Txid};
 use redb::{Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, Table, TableDefinition};
 
 use crate::blobs::{BlockBlobStore, PreparedBlob};
@@ -3002,13 +3002,14 @@ fn next_spark_name_record(
     } else {
         height
     };
+    let additional_info = name_data.additional_info_lossy().into_owned();
     SparkNameRecord {
         name: key,
         spark_address: name_data.spark_address,
         txid: txid_bytes,
         updated_height: height,
         expires_height,
-        additional_info: name_data.additional_info,
+        additional_info,
         active,
     }
 }

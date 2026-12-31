@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 arc-swap.workspace = true
-firo.workspace = true
+firo-rs.workspace = true
 firodata-db.workspace = true
 serde.workspace = true
 thiserror.workspace = true

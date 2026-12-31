@@ -13,22 +13,22 @@ pub enum SyncError {
     Io(#[from] std::io::Error),
     /// Firo P2P wire or socket error.
     #[error("P2P error: {0}")]
-    P2p(#[from] firo::p2p::P2pError),
+    P2p(#[from] firo_rs::p2p::P2pError),
     /// FiroPoW proof-of-work verification failure.
     #[error("FiroPoW error: {0}")]
-    Pow(#[from] firo::pow::PowError),
+    Pow(#[from] firo_rs::pow::PowError),
     /// Firo Evolution / LLMQ verification failure.
     #[error("Evo error: {0}")]
-    Evo(#[from] firo::evo::EvoError),
+    Evo(#[from] firo_rs::evo::EvoError),
     /// Checkpoint mismatch on a received header.
     #[error("checkpoint mismatch at height {height}: expected {expected}, got {got}")]
     CheckpointMismatch {
         /// Checkpoint block height.
         height: u32,
         /// Expected canonical block hash.
-        expected: firo::BlockHash,
+        expected: firo_rs::BlockHash,
         /// Received block hash.
-        got: firo::BlockHash,
+        got: firo_rs::BlockHash,
     },
     /// Invalid block merkle root or CVE-2012-2459 mutation detected.
     #[error("invalid merkle root at height {height}")]

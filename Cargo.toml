@@ -33,7 +33,7 @@ similar_names = "allow"
 return_self_not_must_use = "allow"
 
 [workspace.dependencies]
-firo = { git = "https://github.com/jzbz/firo-rs", rev = "069cf8811add381b0b412afe322676f58a65893d", default-features = false, features = ["std", "crypto", "pow", "spark", "evo", "p2p", "serde"] }
+firo-rs = { version = "0.1.0", default-features = false, features = ["std", "crypto", "pow", "spark", "evo", "p2p", "serde"] }
 firodata-db = { path = "crates/firodata-db" }
 firodata-sync = { path = "crates/firodata-sync" }
 firodata-crawler = { path = "crates/firodata-crawler" }
@@ -85,7 +85,7 @@ workspace = true
 [dependencies]
 axum.workspace = true
 clap.workspace = true
-firo.workspace = true
+firo-rs.workspace = true
 firodata-db.workspace = true
 firodata-sync.workspace = true
 firodata-crawler.workspace = true

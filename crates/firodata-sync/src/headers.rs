@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use firo::p2p::{AddrV2, MAX_HEADERS_RESULTS, NetworkMessage, PeerConnection};
-use firo::pow::{EpochContext, clamped_epoch_number, verify_header};
-use firo::{Block, BlockHash, BlockHeader, HeaderPow, Network};
+use firo_rs::p2p::{AddrV2, MAX_HEADERS_RESULTS, NetworkMessage, PeerConnection};
+use firo_rs::pow::{EpochContext, clamped_epoch_number, verify_header};
+use firo_rs::{Block, BlockHash, BlockHeader, HeaderPow, Network};
 use firodata_db::{ChainStore, HeaderMeta, PowEra};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -954,7 +954,7 @@ fn build_locator_with_buffers(
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use firo::p2p::{HeadersMessage, NetAddr, ServiceFlags, TimestampedNetAddr};
+    use firo_rs::p2p::{HeadersMessage, NetAddr, ServiceFlags, TimestampedNetAddr};
     use tempfile::tempdir;
     use tokio::net::{TcpListener, TcpStream};
 
@@ -1036,7 +1036,7 @@ mod tests {
         let forged_below_cp = BlockHeader {
             version: 2,
             prev_blockhash: cp1.hash,
-            merkle_root: firo::MerkleRoot::from_bytes([0x11; 32]),
+            merkle_root: firo_rs::MerkleRoot::from_bytes([0x11; 32]),
             time: 1_475_021_000,
             bits: 0x0300_0001, // huge claimed chainwork
             pow: HeaderPow::Legacy { nonce: 7 },
@@ -1065,7 +1065,7 @@ mod tests {
         let forged_legacy_above_cp = BlockHeader {
             version: 2,
             prev_blockhash: cp_last.hash,
-            merkle_root: firo::MerkleRoot::from_bytes([0x22; 32]),
+            merkle_root: firo_rs::MerkleRoot::from_bytes([0x22; 32]),
             time: 1_750_000_150,
             bits: 0x1c00_9e77,
             pow: HeaderPow::Legacy { nonce: 9 },
@@ -1232,7 +1232,7 @@ mod tests {
             let hdr = BlockHeader {
                 version: 2,
                 prev_blockhash: prev,
-                merkle_root: firo::MerkleRoot::from_bytes([i as u8; 32]),
+                merkle_root: firo_rs::MerkleRoot::from_bytes([i as u8; 32]),
                 time: 1_475_020_800 + i * 150,
                 bits: 0x0300_0001,
                 pow: HeaderPow::Legacy { nonce: i },
@@ -1321,7 +1321,7 @@ mod tests {
             let hdr = BlockHeader {
                 version: 2,
                 prev_blockhash: prev,
-                merkle_root: firo::MerkleRoot::from_bytes([(h & 0xff) as u8; 32]),
+                merkle_root: firo_rs::MerkleRoot::from_bytes([(h & 0xff) as u8; 32]),
                 time: genesis.time + h * 150,
                 bits: 0x207f_ffff,
                 pow: HeaderPow::Legacy { nonce: h },

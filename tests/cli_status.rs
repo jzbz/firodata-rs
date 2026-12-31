@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use firo::{Block, Network};
+use firo_rs::{Block, Network};
 use firodata_db::ChainStore;
 
 struct TempDirGuard(PathBuf);

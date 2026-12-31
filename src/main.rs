@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use firo::{Amount, BlockHash, Network};
+use firo_rs::{Amount, BlockHash, Network};
 use firodata_crawler::{CrawlerConfig, NetworkCrawler};
 use firodata_db::{ChainStore, CrawlerStore};
 use firodata_sync::{

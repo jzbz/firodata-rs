@@ -1,7 +1,7 @@
 //! Consensus checkpoints and 256-bit cumulative chainwork arithmetic.
 
-use firo::pow::compact_bits_to_boundary;
-use firo::{BlockHash, Network};
+use firo_rs::pow::compact_bits_to_boundary;
+use firo_rs::{BlockHash, Network};
 
 use crate::error::{Result, SyncError};
 

@@ -6,11 +6,11 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
-use firo::crypto::bls::{BlsPublicKey, BlsScheme};
-use firo::evo::{ChainLockSig, InstantSendLock, LlmqType};
-use firo::p2p::{InvType, Inventory, NetworkMessage, PeerConnection};
-use firo::primitives::encoding::serialized_size;
-use firo::{Amount, BlockHash, Network, Transaction, Txid};
+use firo_rs::crypto::bls::{BlsPublicKey, BlsScheme};
+use firo_rs::evo::{ChainLockSig, InstantSendLock, LlmqType};
+use firo_rs::p2p::{InvType, Inventory, NetworkMessage, PeerConnection};
+use firo_rs::primitives::encoding::serialized_size;
+use firo_rs::{Amount, BlockHash, Network, Transaction, Txid};
 use firodata_db::{ChainStore, QuorumRecord};
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
@@ -1016,7 +1016,7 @@ async fn run_live_peer_worker(
                         _ => {}
                     }
                 }
-                Err(firo::p2p::P2pError::Timeout) => {
+                Err(firo_rs::p2p::P2pError::Timeout) => {
                     if last_rx.elapsed() >= liveness_deadline {
                         debug!("live peer {addr} ping timed out without inbound frames; rotating");
                         break;
@@ -1060,12 +1060,12 @@ async fn run_live_peer_worker(
 
 #[cfg(test)]
 mod tests {
-    use firo::crypto::bls::{BlsScheme, BlsSecretKey};
-    use firo::evo::{DynBitSet, FinalCommitment, InstantSendLock, LlmqType, SimplifiedMnList};
-    use firo::p2p::{PeerConnection, ServiceFlags};
-    use firo::primitives::block::compute_merkle_root;
-    use firo::primitives::transaction::{OutPoint, TxIn, TxOut};
-    use firo::{Amount, Block, BlockHeader, HeaderPow, ScriptBuf, TxType, Uint256};
+    use firo_rs::crypto::bls::{BlsScheme, BlsSecretKey};
+    use firo_rs::evo::{DynBitSet, FinalCommitment, InstantSendLock, LlmqType, SimplifiedMnList};
+    use firo_rs::p2p::{PeerConnection, ServiceFlags};
+    use firo_rs::primitives::block::compute_merkle_root;
+    use firo_rs::primitives::transaction::{OutPoint, TxIn, TxOut};
+    use firo_rs::{Amount, Block, BlockHeader, HeaderPow, ScriptBuf, TxType, Uint256};
     use tempfile::tempdir;
     use tokio::net::TcpListener;
 
@@ -1137,8 +1137,8 @@ mod tests {
             version: FinalCommitment::CURRENT_VERSION,
             llmq_type: LlmqType::Llmq5_60,
             quorum_hash,
-            signers: DynBitSet(vec![true; 5]),
-            valid_members: DynBitSet(vec![true; 5]),
+            signers: DynBitSet::new(vec![true; 5]),
+            valid_members: DynBitSet::new(vec![true; 5]),
             quorum_public_key: quorum_pk.to_bytes(BlsScheme::Basic),
             quorum_vvec_hash: Uint256::from_bytes([0x11; 32]),
             quorum_sig: [0u8; 96],
@@ -1272,7 +1272,7 @@ mod tests {
             header: BlockHeader {
                 version: 2,
                 prev_blockhash: genesis.block_hash(),
-                merkle_root: firo::primitives::block::compute_merkle_root(&[cb.txid()]).0,
+                merkle_root: firo_rs::primitives::block::compute_merkle_root(&[cb.txid()]).0,
                 time: genesis.header.time + 150,
                 bits: genesis.header.bits,
                 pow: HeaderPow::Legacy { nonce: 1 },
@@ -1291,8 +1291,8 @@ mod tests {
             version: FinalCommitment::CURRENT_VERSION,
             llmq_type: LlmqType::Llmq5_60,
             quorum_hash,
-            signers: DynBitSet(vec![true; 5]),
-            valid_members: DynBitSet(vec![true; 5]),
+            signers: DynBitSet::new(vec![true; 5]),
+            valid_members: DynBitSet::new(vec![true; 5]),
             quorum_public_key: quorum_pk.to_bytes(BlsScheme::Basic),
             quorum_vvec_hash: Uint256::from_bytes([0x11; 32]),
             quorum_sig: [0u8; 96],

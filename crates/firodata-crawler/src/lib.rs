@@ -18,9 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
-use firo::Network;
-use firo::evo::ServiceAddr;
-use firo::p2p::{AddrV2, NetworkMessage, PeerConfig, PeerConnection, TimestampedNetAddr};
+use firo_rs::Network;
+use firo_rs::evo::ServiceAddr;
+use firo_rs::p2p::{AddrV2, NetworkMessage, PeerConfig, PeerConnection, TimestampedNetAddr};
 use firodata_db::{ChainStore, CrawledNode, CrawlerStore};
 use tokio::net::lookup_host;
 use tokio::sync::watch;
@@ -974,7 +974,7 @@ fn unix_now() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use firo::p2p::{AddrV2Entry, ServiceFlags};
+    use firo_rs::p2p::{AddrV2Entry, ServiceFlags};
     use tempfile::tempdir;
     use tokio::net::TcpListener;
 
@@ -1357,7 +1357,7 @@ mod tests {
      {
         use std::net::Ipv4Addr;
 
-        use firo::p2p::{AddrV2Entry, ServiceFlags};
+        use firo_rs::p2p::{AddrV2Entry, ServiceFlags};
         use tokio::net::TcpListener;
 
         let default_port = Network::Regtest.default_p2p_port();

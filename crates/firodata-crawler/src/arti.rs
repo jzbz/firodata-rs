@@ -105,7 +105,7 @@ impl ArtiDialer {
     }
 
     /// Connects to `(host, port)` over Tor and bridges the stream to a local
-    /// loopback [`TcpStream`] compatible with `firo::p2p::PeerConnection`.
+    /// loopback [`TcpStream`] compatible with `firo_rs::p2p::PeerConnection`.
     pub async fn connect(&self, host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
         self.ensure_bootstrapping();
         tokio::time::timeout(timeout, async move {

@@ -8,9 +8,9 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
-use firo::primitives::encoding::serialized_size;
-use firo::spark::{Params as SparkParams, SpendTransaction, SpendTransactionVersion};
-use firo::{Amount, Transaction, TxType, Txid};
+use firo_rs::primitives::encoding::serialized_size;
+use firo_rs::spark::{Params as SparkParams, SpendTransaction, SpendTransactionVersion};
+use firo_rs::{Amount, Transaction, TxType, Txid};
 use firodata_db::{ChainStore, ScriptKind};
 use serde::Serialize;
 
@@ -512,8 +512,8 @@ fn unix_now() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use firo::primitives::transaction::{OutPoint, TxIn, TxOut};
-    use firo::{Amount, Block, Network, PubkeyHash, ScriptBuf, TransparentAddress};
+    use firo_rs::primitives::transaction::{OutPoint, TxIn, TxOut};
+    use firo_rs::{Amount, Block, Network, PubkeyHash, ScriptBuf, TransparentAddress};
     use tempfile::tempdir;
 
     use super::*;
@@ -539,15 +539,15 @@ mod tests {
             extra_payload: Vec::new(),
         };
         let cb_txid = cb.txid();
-        let (mr, _) = firo::primitives::block::compute_merkle_root(&[cb_txid]);
+        let (mr, _) = firo_rs::primitives::block::compute_merkle_root(&[cb_txid]);
         let blk1 = Block {
-            header: firo::BlockHeader {
+            header: firo_rs::BlockHeader {
                 version: 2,
                 prev_blockhash: genesis.block_hash(),
                 merkle_root: mr,
                 time: 1_420_000_000,
                 bits: 0x207f_ffff,
-                pow: firo::HeaderPow::Legacy { nonce: 1 },
+                pow: firo_rs::HeaderPow::Legacy { nonce: 1 },
             },
             transactions: vec![cb],
         };
@@ -682,15 +682,15 @@ mod tests {
             extra_payload: Vec::new(),
         };
         let cb_txid = cb.txid();
-        let (mr, _) = firo::primitives::block::compute_merkle_root(&[cb_txid]);
+        let (mr, _) = firo_rs::primitives::block::compute_merkle_root(&[cb_txid]);
         let blk1 = Block {
-            header: firo::BlockHeader {
+            header: firo_rs::BlockHeader {
                 version: 2,
                 prev_blockhash: genesis.block_hash(),
                 merkle_root: mr,
                 time: 1_420_000_000,
                 bits: 0x207f_ffff,
-                pow: firo::HeaderPow::Legacy { nonce: 1 },
+                pow: firo_rs::HeaderPow::Legacy { nonce: 1 },
             },
             transactions: vec![cb],
         };
@@ -769,15 +769,15 @@ mod tests {
             lock_time: 1,
             extra_payload: Vec::new(),
         };
-        let (mr2, _) = firo::primitives::block::compute_merkle_root(&[cb2.txid(), tx_b_id]);
+        let (mr2, _) = firo_rs::primitives::block::compute_merkle_root(&[cb2.txid(), tx_b_id]);
         let blk2 = Block {
-            header: firo::BlockHeader {
+            header: firo_rs::BlockHeader {
                 version: 2,
                 prev_blockhash: blk1.block_hash(),
                 merkle_root: mr2,
                 time: 1_420_000_150,
                 bits: 0x207f_ffff,
-                pow: firo::HeaderPow::Legacy { nonce: 2 },
+                pow: firo_rs::HeaderPow::Legacy { nonce: 2 },
             },
             transactions: vec![cb2, tx_b_confirm],
         };

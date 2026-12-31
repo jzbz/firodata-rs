@@ -1829,108 +1829,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
-name = "firo"
+name = "firo-rs"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=069cf8811add381b0b412afe322676f58a65893d#069cf8811add381b0b412afe322676f58a65893d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6647114c4da3dc54fee89751d7eed867d5c1fe20e061e9d73f3cf79942ed7edd"
 dependencies = [
- "firo-crypto",
- "firo-evo",
- "firo-hashes",
- "firo-p2p",
- "firo-pow",
- "firo-primitives",
- "firo-spark",
-]
-
-[[package]]
-name = "firo-crypto"
-version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=069cf8811add381b0b412afe322676f58a65893d#069cf8811add381b0b412afe322676f58a65893d"
-dependencies = [
+ "aes",
  "ark-bls12-381",
  "ark-ec",
  "ark-ff",
+ "bech32",
  "bip39",
- "firo-hashes",
- "firo-primitives",
+ "bs58",
+ "chacha20poly1305",
+ "getrandom 0.4.4",
  "hmac 0.13.0",
  "k256",
- "serde",
- "sha2 0.11.3",
- "zeroize",
-]
-
-[[package]]
-name = "firo-evo"
-version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=069cf8811add381b0b412afe322676f58a65893d#069cf8811add381b0b412afe322676f58a65893d"
-dependencies = [
- "firo-crypto",
- "firo-hashes",
- "firo-primitives",
- "serde",
-]
-
-[[package]]
-name = "firo-hashes"
-version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=069cf8811add381b0b412afe322676f58a65893d#069cf8811add381b0b412afe322676f58a65893d"
-dependencies = [
+ "keccak",
+ "rand_core 0.10.1",
  "ripemd",
  "serde",
  "sha2 0.11.3",
-]
-
-[[package]]
-name = "firo-p2p"
-version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=069cf8811add381b0b412afe322676f58a65893d#069cf8811add381b0b412afe322676f58a65893d"
-dependencies = [
- "firo-crypto",
- "firo-evo",
- "firo-hashes",
- "firo-primitives",
- "getrandom 0.4.4",
- "serde",
  "sha3",
  "tokio",
-]
-
-[[package]]
-name = "firo-pow"
-version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=069cf8811add381b0b412afe322676f58a65893d#069cf8811add381b0b412afe322676f58a65893d"
-dependencies = [
- "firo-hashes",
- "firo-primitives",
- "keccak",
- "sha3",
-]
-
-[[package]]
-name = "firo-primitives"
-version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=069cf8811add381b0b412afe322676f58a65893d#069cf8811add381b0b412afe322676f58a65893d"
-dependencies = [
- "bs58",
- "firo-hashes",
- "serde",
- "zeroize",
-]
-
-[[package]]
-name = "firo-spark"
-version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=069cf8811add381b0b412afe322676f58a65893d#069cf8811add381b0b412afe322676f58a65893d"
-dependencies = [
- "aes",
- "bech32",
- "chacha20poly1305",
- "firo-hashes",
- "firo-primitives",
- "k256",
- "rand_core 0.10.1",
- "sha2 0.11.3",
  "zeroize",
 ]
 
@@ -1940,7 +1861,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "arti-client",
- "firo",
+ "firo-rs",
  "firodata-db",
  "maxminddb",
  "reqwest",
@@ -1958,7 +1879,7 @@ dependencies = [
 name = "firodata-db"
 version = "0.1.0"
 dependencies = [
- "firo",
+ "firo-rs",
  "lz4_flex",
  "postcard",
  "redb",
@@ -1974,7 +1895,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
- "firo",
+ "firo-rs",
  "firodata-crawler",
  "firodata-db",
  "firodata-sync",
@@ -1991,7 +1912,7 @@ name = "firodata-sync"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
- "firo",
+ "firo-rs",
  "firodata-db",
  "serde",
  "tempfile",
@@ -2008,7 +1929,7 @@ dependencies = [
  "askama",
  "axum",
  "base64 0.23.1",
- "firo",
+ "firo-rs",
  "firodata-crawler",
  "firodata-db",
  "firodata-sync",

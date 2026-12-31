@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-firo.workspace = true
+firo-rs.workspace = true
 lz4_flex.workspace = true
 postcard.workspace = true
 redb.workspace = true

@@ -34,7 +34,7 @@ pub enum DbError {
     Lz4(#[from] lz4_flex::block::DecompressError),
     /// Firo consensus decoding error.
     #[error("Firo consensus decode error: {0}")]
-    FiroEncode(#[from] firo::primitives::EncodeError),
+    FiroEncode(#[from] firo_rs::primitives::EncodeError),
     /// Structural/invariant violation (e.g. non-contiguous height or missing undo record).
     #[error("database invariant violation: {0}")]
     Invariant(String),

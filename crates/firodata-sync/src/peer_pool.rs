@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use firo::Network;
-use firo::p2p::{PeerConfig, PeerConnection, ServiceFlags};
+use firo_rs::Network;
+use firo_rs::p2p::{PeerConfig, PeerConnection, ServiceFlags};
 use tokio::net::lookup_host;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};

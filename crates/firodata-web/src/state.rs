@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use arc_swap::ArcSwap;
 use axum::body::Bytes;
-use firo::{Network, TxType, Txid};
+use firo_rs::{Network, TxType, Txid};
 use firodata_crawler::NetworkSnapshot;
 use firodata_db::{AddrKey, ChainStore, DailyStats, ScriptKind, SparkNameRecord};
 use firodata_sync::{LiveEvent, Mempool, MempoolSnapshot, SyncStatus, TxBroadcaster};
