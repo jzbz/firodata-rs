@@ -276,6 +276,11 @@ async fn main() {
             }
         };
         if run_backfill {
+            match store.backfill_supply() {
+                Ok(true) => info!("repaired historical supply accounting in chain.redb"),
+                Ok(false) => {}
+                Err(e) => error!("failed repairing supply accounting: {e}"),
+            }
             match store.backfill_spark_names() {
                 Ok(0) => {}
                 Ok(n) => info!("backfilled {n} Spark Name update(s) from indexed Spark blocks"),
@@ -539,8 +544,17 @@ async fn main() {
                         .map_or_else(|| "none".into(), |h| h.to_string()),
                     BlockHash::from_bytes(s.indexed_hash)
                 );
+                let supply = firodata_db::supply_breakdown(
+                    cli.network,
+                    s.indexed_height,
+                    s.total_issued_sat,
+                );
                 println!("total_txs:      {}", s.total_txs);
                 println!("total_issued:   {}", Amount::from_sat(s.total_issued_sat));
+                println!(
+                    "circulating:    {}",
+                    Amount::from_sat(supply.circulating_supply_sat)
+                );
                 println!(
                     "spark:          {} mints / {} spends",
                     s.total_spark_mints, s.total_spark_spends

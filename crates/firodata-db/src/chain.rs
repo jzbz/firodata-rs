@@ -24,8 +24,8 @@ use crate::blobs::{BlockBlobStore, PreparedBlob};
 use crate::error::{DbError, Result};
 use crate::types::{
     AddrKey, AddrTotals, BlockMeta, BlockUndo, ChainSummary, DailyStats, HeaderMeta, MnRecord,
-    PowEra, QuorumRecord, ScriptKind, SparkEvent, SparkEventKind, SparkNameRecord, TxLoc,
-    UtxoEntry,
+    PowEra, QuorumRecord, ScriptKind, SparkEvent, SparkEventKind, SparkNameRecord, SupplyBreakdown,
+    TxLoc, UtxoEntry,
 };
 
 /// Rolling number of recent blocks retained in `undo_log` for instant reorg rollback.
@@ -33,11 +33,95 @@ pub const MAX_UNDO_DEPTH: u32 = 200;
 
 /// Schema version stored in `meta["schema_version"]`.
 const SCHEMA_VERSION: u32 = 2;
+/// Supply accounting revision stored in `meta["supply_version"]`.
+///
+/// * Version 1 (implicit / absent): `total_issued_sat` and `chart_daily.issued_sat` summed raw
+///   `coinbase_value_sat` (subsidy + claimed transaction fees).
+/// * Version 2: `total_issued_sat` and `chart_daily.issued_sat` sum net newly minted block
+///   subsidy (`coinbase_value_sat - total_fees_sat`), matching Firo Core's
+///   `CBlockTreeDB::AddTotalSupply(block.vtx[0]->GetValueOut() - nFees)`.
+const SUPPLY_VERSION: u32 = 2;
 const META_KEY_SCHEMA: &str = "schema_version";
 const META_KEY_NETWORK: &str = "network";
 const META_KEY_SUMMARY: &str = "chain_summary";
 const META_KEY_MN_LIST_HASH: &str = "mn_list_hash";
 const META_KEY_SPARK_NAMES_BACKFILLED: &str = "spark_names_v2_backfilled";
+const META_KEY_SUPPLY_VERSION: &str = "supply_version";
+
+/// Mainnet block height at which Zerocoin mints and spends were permanently disabled
+/// (`nDisableZerocoinStartBlock` in Firo Core `src/chainparams.cpp`).
+pub const MAINNET_ZEROCOIN_CLOSE_HEIGHT: u32 = 157_000;
+
+/// Zerocoin forge imbalance applied by Firo Core `gettotalsupply` (`-getzerocoinpoolbalance()`):
+/// the closed Zerocoin pool holds `-498,397.00000000 FIRO` (`561,324` minted minus `1,059,721`
+/// spent), so subtracting the negative pool balance adds `+498,397.00000000 FIRO`.
+pub const MAINNET_ZEROCOIN_FORGE_ADJUSTMENT_SAT: i64 = 49_839_700_000_000;
+
+/// Mainnet block height of the CVE-2018-17144 duplicate-input exploit (`getCVE17144amount()`).
+pub const MAINNET_CVE_17144_HEIGHT: u32 = 293_526;
+
+/// Coins forged via CVE-2018-17144 at mainnet block 293,526 (`+320,841.99803185 FIRO`).
+pub const MAINNET_CVE_17144_ADJUSTMENT_SAT: i64 = 32_084_199_803_185;
+
+/// Mainnet block height of the provably unrecoverable burn transaction
+/// `0b53178c1b22bae4c04ef943ee6d6d30f2483327fe9beb54952951592e8ce368`.
+pub const MAINNET_BURN_HEIGHT: u32 = 343_318;
+
+/// Provably unrecoverable coins burned at mainnet block 343,318 (`-168,101.68037465 FIRO`).
+pub const MAINNET_BURN_ADJUSTMENT_SAT: i64 = -16_810_168_037_465;
+
+/// Computes a single block's net newly minted subsidy in satoshis, excluding transaction fees
+/// (`coinbase_value - fees`, matching Firo Core's `AddTotalSupply`).
+#[inline]
+pub const fn block_minted_sat(coinbase_value_sat: u64, total_fees_sat: u64) -> u64 {
+    coinbase_value_sat.saturating_sub(total_fees_sat)
+}
+
+/// Computes the full [`SupplyBreakdown`] for `network` at `indexed_height` given cumulative
+/// fee-free mined coinbase subsidy `mined_issued_sat`.
+#[inline]
+pub const fn supply_breakdown(
+    network: Network,
+    indexed_height: Option<u32>,
+    mined_issued_sat: u64,
+) -> SupplyBreakdown {
+    let (zerocoin_forge_sat, cve_2018_17144_sat, unrecoverable_burn_sat) =
+        match (network, indexed_height) {
+            (Network::Mainnet, Some(h)) => (
+                if h >= MAINNET_ZEROCOIN_CLOSE_HEIGHT {
+                    MAINNET_ZEROCOIN_FORGE_ADJUSTMENT_SAT
+                } else {
+                    0
+                },
+                if h >= MAINNET_CVE_17144_HEIGHT {
+                    MAINNET_CVE_17144_ADJUSTMENT_SAT
+                } else {
+                    0
+                },
+                if h >= MAINNET_BURN_HEIGHT {
+                    MAINNET_BURN_ADJUSTMENT_SAT
+                } else {
+                    0
+                },
+            ),
+            _ => (0, 0, 0),
+        };
+    let net_adjustment_sat = zerocoin_forge_sat + cve_2018_17144_sat + unrecoverable_burn_sat;
+    let circulating_supply_sat = if net_adjustment_sat >= 0 {
+        mined_issued_sat.saturating_add(net_adjustment_sat as u64)
+    } else {
+        mined_issued_sat.saturating_sub(net_adjustment_sat.unsigned_abs())
+    };
+    SupplyBreakdown {
+        indexed_height,
+        mined_issued_sat,
+        zerocoin_forge_sat,
+        cve_2018_17144_sat,
+        unrecoverable_burn_sat,
+        net_adjustment_sat,
+        circulating_supply_sat,
+    }
+}
 
 /// Block height at which Spark Names activated on `network` (matches Firo Core `chainparams.cpp`).
 #[inline]
@@ -434,6 +518,7 @@ impl ChainStore {
                     META_KEY_SUMMARY,
                     encode(&ChainSummary::default())?.as_slice(),
                 )?;
+                meta.insert(META_KEY_SUPPLY_VERSION, encode(&SUPPLY_VERSION)?.as_slice())?;
             }
         }
         txn.commit()?;
@@ -1367,6 +1452,7 @@ impl ChainStore {
                         .insert_fresh(block_hash_bytes, *height);
 
                     // 6. Update UTC daily chart aggregates.
+                    let block_issued_sat = block_minted_sat(coinbase_value, block_total_fees);
                     let day = block.header.time / 86_400;
                     let mut daily: DailyStats = overlay
                         .chart_daily
@@ -1383,7 +1469,7 @@ impl ChainStore {
                     daily.total_size_bytes =
                         daily.total_size_bytes.saturating_add(u64::from(block_size));
                     daily.total_fees_sat = daily.total_fees_sat.saturating_add(block_total_fees);
-                    daily.issued_sat = daily.issued_sat.saturating_add(coinbase_value);
+                    daily.issued_sat = daily.issued_sat.saturating_add(block_issued_sat);
                     daily.spark_mints = daily
                         .spark_mints
                         .saturating_add(u64::from(block_spark_mints));
@@ -1419,7 +1505,7 @@ impl ChainStore {
                     summary.indexed_height = Some(*height);
                     summary.indexed_hash = block_hash_bytes;
                     summary.total_issued_sat =
-                        summary.total_issued_sat.saturating_add(coinbase_value);
+                        summary.total_issued_sat.saturating_add(block_issued_sat);
                     summary.total_txs = summary.total_txs.saturating_add(u64::from(block_tx_count));
                     summary.total_spark_mints = summary
                         .total_spark_mints
@@ -1588,6 +1674,8 @@ impl ChainStore {
                 }
 
                 // Reverse daily chart aggregates.
+                let undo_issued_sat =
+                    block_minted_sat(undo.coinbase_value_sat, undo.total_fees_sat);
                 let existing_day = overlay
                     .chart_daily
                     .get(&undo.day, |&d| {
@@ -1603,7 +1691,7 @@ impl ChainStore {
                     daily.total_size_bytes =
                         daily.total_size_bytes.saturating_sub(u64::from(undo.size));
                     daily.total_fees_sat = daily.total_fees_sat.saturating_sub(undo.total_fees_sat);
-                    daily.issued_sat = daily.issued_sat.saturating_sub(undo.coinbase_value_sat);
+                    daily.issued_sat = daily.issued_sat.saturating_sub(undo_issued_sat);
                     daily.spark_mints = daily
                         .spark_mints
                         .saturating_sub(u64::from(undo.spark_mints));
@@ -1619,9 +1707,7 @@ impl ChainStore {
                     }
                 }
 
-                summary.total_issued_sat = summary
-                    .total_issued_sat
-                    .saturating_sub(undo.coinbase_value_sat);
+                summary.total_issued_sat = summary.total_issued_sat.saturating_sub(undo_issued_sat);
                 summary.total_txs = summary.total_txs.saturating_sub(u64::from(undo.tx_count));
                 summary.total_spark_mints = summary
                     .total_spark_mints
@@ -2302,6 +2388,161 @@ impl ChainStore {
             out.push((k.value(), decode(v.value())?));
         }
         Ok(out)
+    }
+
+    /// Returns the current [`SupplyBreakdown`] (mined subsidy plus Firo Core `gettotalsupply`
+    /// mainnet historical adjustments).
+    pub fn supply_breakdown(&self) -> Result<SupplyBreakdown> {
+        let summary = self.chain_summary()?;
+        Ok(supply_breakdown(
+            self.network,
+            summary.indexed_height,
+            summary.total_issued_sat,
+        ))
+    }
+
+    /// One-time idempotent in-place migration for already-synced databases: recomputes
+    /// `chart_daily.issued_sat` and `ChainSummary.total_issued_sat` directly from stored
+    /// [`BlockMeta`] records using fee-free block subsidy (`coinbase_value_sat - total_fees_sat`)
+    /// so existing databases self-heal without re-syncing or decompressing block blobs.
+    ///
+    /// Returns `Ok(true)` if the migration ran and updated the supply version marker, or
+    /// `Ok(false)` if the database was already at [`SUPPLY_VERSION`].
+    pub fn backfill_supply(&self) -> Result<bool> {
+        let already_done = {
+            let txn = self.db.begin_read()?;
+            let meta = txn.open_table(META)?;
+            meta.get(META_KEY_SUPPLY_VERSION)?
+                .map(|v| decode::<u32>(v.value()))
+                .transpose()?
+                .is_some_and(|v| v >= SUPPLY_VERSION)
+        };
+        if already_done {
+            return Ok(false);
+        }
+
+        let started = Instant::now();
+        let summary = self.chain_summary()?;
+        if summary.indexed_height.is_none() {
+            let txn = self.db.begin_write()?;
+            {
+                let mut meta = txn.open_table(META)?;
+                meta.insert(META_KEY_SUPPLY_VERSION, encode(&SUPPLY_VERSION)?.as_slice())?;
+            }
+            self.sync_blobs_if_dirty()?;
+            txn.commit()?;
+            return Ok(false);
+        }
+
+        let mut daily_issued: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut total_issued_sat = 0u64;
+        let mut scanned_blocks = 0u64;
+        {
+            let txn = self.db.begin_read()?;
+            let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            for item in blocks_tbl.iter()? {
+                let (_, v) = item?;
+                let meta: BlockMeta = decode(v.value())?;
+                let minted = block_minted_sat(meta.coinbase_value_sat, meta.total_fees_sat);
+                let day = meta.time / 86_400;
+                let entry = daily_issued.entry(day).or_insert(0);
+                *entry = entry.saturating_add(minted);
+                total_issued_sat = total_issued_sat.saturating_add(minted);
+                scanned_blocks += 1;
+            }
+        }
+
+        let old_total = summary.total_issued_sat;
+        let mut updated_days = 0u64;
+        let txn = self.db.begin_write()?;
+        {
+            let mut chart_daily_tbl = txn.open_table(CHART_DAILY)?;
+            let existing_days: Vec<(u32, DailyStats)> = chart_daily_tbl
+                .iter()?
+                .map(|r| {
+                    let (k, v) = r?;
+                    Ok((k.value(), decode::<DailyStats>(v.value())?))
+                })
+                .collect::<Result<_>>()?;
+            let mut scratch = Vec::with_capacity(128);
+            for (day, mut stats) in existing_days {
+                let new_issued = daily_issued.get(&day).copied().unwrap_or(0);
+                if stats.issued_sat != new_issued {
+                    stats.issued_sat = new_issued;
+                    chart_daily_tbl.insert(day, encode_into(&stats, &mut scratch)?)?;
+                    updated_days += 1;
+                }
+            }
+
+            let mut meta_tbl = txn.open_table(META)?;
+            let mut live_summary: ChainSummary = meta_tbl
+                .get(META_KEY_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+            live_summary.total_issued_sat = total_issued_sat;
+            meta_tbl.insert(META_KEY_SUMMARY, encode_into(&live_summary, &mut scratch)?)?;
+            meta_tbl.insert(META_KEY_SUPPLY_VERSION, encode(&SUPPLY_VERSION)?.as_slice())?;
+        }
+        self.sync_blobs_if_dirty()?;
+        txn.commit()?;
+        if old_total != total_issued_sat || updated_days > 0 {
+            self.bump_write_gen();
+        }
+        tracing::info!(
+            "repaired supply accounting across {} blocks ({} daily bucket(s) updated): total_issued_sat {} -> {} in {:.2}s",
+            scanned_blocks,
+            updated_days,
+            old_total,
+            total_issued_sat,
+            started.elapsed().as_secs_f64()
+        );
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_corrupt_supply_to_v1(&self) -> Result<()> {
+        let mut daily_raw: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut total_raw = 0u64;
+        {
+            let txn = self.db.begin_read()?;
+            let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            for item in blocks_tbl.iter()? {
+                let (_, v) = item?;
+                let meta: BlockMeta = decode(v.value())?;
+                let day = meta.time / 86_400;
+                let entry = daily_raw.entry(day).or_insert(0);
+                *entry = entry.saturating_add(meta.coinbase_value_sat);
+                total_raw = total_raw.saturating_add(meta.coinbase_value_sat);
+            }
+        }
+        let txn = self.db.begin_write()?;
+        {
+            let mut chart_daily_tbl = txn.open_table(CHART_DAILY)?;
+            let existing_days: Vec<(u32, DailyStats)> = chart_daily_tbl
+                .iter()?
+                .map(|r| {
+                    let (k, v) = r?;
+                    Ok((k.value(), decode::<DailyStats>(v.value())?))
+                })
+                .collect::<Result<_>>()?;
+            let mut scratch = Vec::with_capacity(128);
+            for (day, mut stats) in existing_days {
+                stats.issued_sat = daily_raw.get(&day).copied().unwrap_or(0);
+                chart_daily_tbl.insert(day, encode_into(&stats, &mut scratch)?)?;
+            }
+            let mut meta_tbl = txn.open_table(META)?;
+            let mut summary: ChainSummary = meta_tbl
+                .get(META_KEY_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+            summary.total_issued_sat = total_raw;
+            meta_tbl.insert(META_KEY_SUMMARY, encode_into(&summary, &mut scratch)?)?;
+            meta_tbl.remove(META_KEY_SUPPLY_VERSION)?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     /// One-time migration for already-synced databases: scans indexed Spark spend

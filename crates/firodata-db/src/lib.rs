@@ -8,15 +8,17 @@ pub mod types;
 
 pub use blobs::{BlockBlobStore, PreparedBlob};
 pub use chain::{
-    ChainStore, MAX_UNDO_DEPTH, PreparedBlock, decode_spark_spend_payload, extract_spark_name_data,
-    is_spark_name_active, spark_names_start_block,
+    ChainStore, MAINNET_BURN_ADJUSTMENT_SAT, MAINNET_BURN_HEIGHT, MAINNET_CVE_17144_ADJUSTMENT_SAT,
+    MAINNET_CVE_17144_HEIGHT, MAINNET_ZEROCOIN_CLOSE_HEIGHT, MAINNET_ZEROCOIN_FORGE_ADJUSTMENT_SAT,
+    MAX_UNDO_DEPTH, PreparedBlock, block_minted_sat, decode_spark_spend_payload,
+    extract_spark_name_data, is_spark_name_active, spark_names_start_block, supply_breakdown,
 };
 pub use crawler::CrawlerStore;
 pub use error::{DbError, Result};
 pub use types::{
     AddrKey, AddrTotals, BlockBlobPtr, BlockMeta, BlockUndo, ChainSummary, CrawledNode, DailyStats,
     GeoRecord, HeaderMeta, MnRecord, PowEra, QuorumRecord, ScriptKind, SparkEvent, SparkEventKind,
-    SparkNameRecord, TxLoc, UtxoEntry,
+    SparkNameRecord, SupplyBreakdown, TxLoc, UtxoEntry,
 };
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -1772,5 +1774,191 @@ mod tests {
             reopened.list_addr_txs(&alice_key, None, 10).unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn supply_excludes_tx_fees_handles_underminted_and_rolls_back_symmetrically() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x11; 20]), Network::Mainnet);
+        let bob = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x22; 20]), Network::Mainnet);
+
+        let genesis = Block::genesis(Network::Mainnet);
+
+        // Block 1: 50 FIRO subsidy, no fees.
+        let cb1 = make_coinbase(1, alice.script_pubkey(), 5_000_000_000);
+        let cb1_txid = cb1.txid();
+        let blk1 = make_block(&genesis, 1_750_000_000, vec![cb1]);
+
+        // Block 2: 50 FIRO subsidy + 0.001 FIRO claimed fee (coinbase = 50.001 FIRO).
+        let spend1 = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(4_999_900_000),
+                bob.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let spend1_txid = spend1.txid();
+        let cb2 = make_coinbase(2, bob.script_pubkey(), 5_000_100_000);
+        let blk2 = make_block(&blk1, 1_750_000_150, vec![cb2, spend1]);
+
+        // Block 3 (next UTC day): miner under-mints 40 FIRO and fails to claim 0.01 FIRO fee
+        // -> net minted = 40.00 - 0.01 = 39.99 FIRO.
+        let spend2 = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(spend1_txid, 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(4_998_900_000),
+                alice.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let cb3 = make_coinbase(3, alice.script_pubkey(), 4_000_000_000);
+        let blk3 = make_block(&blk2, 1_750_086_400, vec![cb3, spend2]);
+
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2), (3, &blk3)])
+            .unwrap();
+
+        let summary = store.chain_summary().unwrap();
+        // 0 + 50.00 + 50.00 + 39.99 = 139.99 FIRO (NOT 140.001 FIRO).
+        assert_eq!(summary.total_issued_sat, 13_999_000_000);
+
+        let daily = store.list_daily_stats().unwrap();
+        let day1 = 1_750_000_000 / 86_400;
+        let day2 = 1_750_086_400 / 86_400;
+        assert_eq!(
+            daily.iter().find(|(d, _)| *d == day1).unwrap().1.issued_sat,
+            10_000_000_000
+        );
+        assert_eq!(
+            daily.iter().find(|(d, _)| *d == day2).unwrap().1.issued_sat,
+            3_999_000_000
+        );
+
+        // Raw BlockMeta still records full coinbase_value_sat and total_fees_sat separately.
+        let m2 = store.get_block_meta(2).unwrap().unwrap();
+        assert_eq!(m2.coinbase_value_sat, 5_000_100_000);
+        assert_eq!(m2.total_fees_sat, 100_000);
+
+        // Roll back block 3, then block 2 — exact inverse.
+        let rb2 = store.rollback_to_height(2).unwrap();
+        assert_eq!(rb2.total_issued_sat, 10_000_000_000);
+        let rb1 = store.rollback_to_height(1).unwrap();
+        assert_eq!(rb1.total_issued_sat, 5_000_000_000);
+        let daily_after = store.list_daily_stats().unwrap();
+        assert_eq!(
+            daily_after
+                .iter()
+                .find(|(d, _)| *d == day1)
+                .unwrap()
+                .1
+                .issued_sat,
+            5_000_000_000
+        );
+        assert!(daily_after.iter().all(|(d, _)| *d != day2));
+    }
+
+    #[test]
+    fn backfill_supply_repairs_legacy_v1_db_and_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x33; 20]), Network::Mainnet);
+        let bob = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x44; 20]), Network::Mainnet);
+
+        let genesis = Block::genesis(Network::Mainnet);
+        let cb1 = make_coinbase(1, alice.script_pubkey(), 5_000_000_000);
+        let cb1_txid = cb1.txid();
+        let blk1 = make_block(&genesis, 1_750_000_000, vec![cb1]);
+
+        let spend1 = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(4_995_000_000),
+                bob.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let cb2 = make_coinbase(2, bob.script_pubkey(), 5_005_000_000);
+        let blk2 = make_block(&blk1, 1_750_000_150, vec![cb2, spend1]);
+
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+
+        // Brand-new store is already marked at SUPPLY_VERSION, so backfill is a no-op.
+        assert!(!store.backfill_supply().unwrap());
+
+        let expected_summary = store.chain_summary().unwrap();
+        let expected_daily = store.list_daily_stats().unwrap();
+        assert_eq!(expected_summary.total_issued_sat, 10_000_000_000);
+
+        // Simulate a legacy pre-fix database where fees were counted into issued_sat.
+        store.debug_corrupt_supply_to_v1().unwrap();
+        assert_eq!(
+            store.chain_summary().unwrap().total_issued_sat,
+            10_005_000_000
+        );
+
+        let gen_before = store.write_generation();
+        assert!(store.backfill_supply().unwrap());
+        assert!(store.write_generation() > gen_before);
+        assert_eq!(store.chain_summary().unwrap(), expected_summary);
+        assert_eq!(store.list_daily_stats().unwrap(), expected_daily);
+
+        // Second invocation is an instant no-op.
+        let gen_after = store.write_generation();
+        assert!(!store.backfill_supply().unwrap());
+        assert_eq!(store.write_generation(), gen_after);
+    }
+
+    #[test]
+    fn supply_breakdown_applies_mainnet_historical_adjustments_at_exact_heights() {
+        let mined = 1_875_478_515_172_169u64;
+
+        // Before genesis / before Zerocoin disable: zero adjustments.
+        let pre = supply_breakdown(
+            Network::Mainnet,
+            Some(MAINNET_ZEROCOIN_CLOSE_HEIGHT - 1),
+            mined,
+        );
+        assert_eq!(pre.net_adjustment_sat, 0);
+        assert_eq!(pre.circulating_supply_sat, mined);
+
+        // At Zerocoin disable (157,000): +498,397 FIRO.
+        let at_zc = supply_breakdown(Network::Mainnet, Some(MAINNET_ZEROCOIN_CLOSE_HEIGHT), mined);
+        assert_eq!(at_zc.zerocoin_forge_sat, 49_839_700_000_000);
+        assert_eq!(at_zc.cve_2018_17144_sat, 0);
+        assert_eq!(at_zc.unrecoverable_burn_sat, 0);
+        assert_eq!(at_zc.net_adjustment_sat, 49_839_700_000_000);
+        assert_eq!(at_zc.circulating_supply_sat, mined + 49_839_700_000_000);
+
+        // At CVE-2018-17144 (293,526): +498,397 + 320,841.99803185 FIRO.
+        let at_cve = supply_breakdown(Network::Mainnet, Some(MAINNET_CVE_17144_HEIGHT), mined);
+        assert_eq!(at_cve.cve_2018_17144_sat, 32_084_199_803_185);
+        assert_eq!(at_cve.unrecoverable_burn_sat, 0);
+        assert_eq!(at_cve.net_adjustment_sat, 81_923_899_803_185);
+
+        // At/after burn tx (343,318): net +651,137.31765720 FIRO.
+        let at_tip = supply_breakdown(Network::Mainnet, Some(1_440_079), mined);
+        assert_eq!(at_tip.unrecoverable_burn_sat, -16_810_168_037_465);
+        assert_eq!(at_tip.net_adjustment_sat, 65_113_731_765_720);
+        assert_eq!(at_tip.circulating_supply_sat, 1_940_592_246_937_889);
+
+        // Non-mainnet networks never apply mainnet historical adjustments.
+        for net in [Network::Testnet, Network::Devnet, Network::Regtest] {
+            let b = supply_breakdown(net, Some(1_500_000), mined);
+            assert_eq!(b.net_adjustment_sat, 0);
+            assert_eq!(b.circulating_supply_sat, mined);
+        }
     }
 }

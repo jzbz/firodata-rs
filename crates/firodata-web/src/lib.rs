@@ -76,6 +76,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         // REST JSON API (/api/v1)
         .route("/api/v1", get(api::api_index))
         .route("/api/v1/status", get(api::api_status))
+        .route("/api/v1/supply", get(api::api_supply))
         .route("/api/v1/price", get(api::api_price))
         .route("/api/v1/blocks", get(api::api_blocks))
         .route("/api/v1/block/{id}", get(api::api_block))
@@ -192,6 +193,7 @@ mod tests {
             "/api",
             "/api/v1",
             "/api/v1/status",
+            "/api/v1/supply",
             "/api/v1/blocks",
             "/api/v1/block/0",
             "/api/v1/map/summary",
@@ -2350,5 +2352,159 @@ mod tests {
         assert!((sj["firo_usd"].as_f64().unwrap() - 0.605).abs() < 1e-6);
 
         mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn api_supply_and_status_report_fee_free_issuance_and_adjustments() {
+        use firo_rs::{
+            Amount, OutPoint, PubkeyHash, ScriptBuf, Transaction, TransparentAddress, TxIn, TxOut,
+            TxType,
+        };
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let (events_tx, _) = broadcast::channel(16);
+        let app = build_router(AppState {
+            store: Arc::clone(&store),
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus::default())),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            price: None,
+            events_tx,
+            shutdown: tokio::sync::watch::channel(false).1,
+            network: Network::Mainnet,
+        });
+
+        // Before genesis is indexed, /api/v1/supply returns 503.
+        let cold = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/supply")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cold.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Connect genesis + block 1 (50 FIRO) + block 2 (50 FIRO + 0.002 FIRO tx fee).
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x55; 20]), Network::Mainnet);
+        let bob = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x66; 20]), Network::Mainnet);
+        let genesis = Block::genesis(Network::Mainnet);
+        let cb1 = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![1, 1]))],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(5_000_000_000),
+                alice.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let cb1_txid = cb1.txid();
+        let mut h1 = genesis.header.clone();
+        h1.prev_blockhash = genesis.block_hash();
+        h1.time = 1_750_000_000;
+        let blk1 = Block {
+            header: h1,
+            transactions: vec![cb1],
+        };
+
+        let spend = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(4_999_800_000),
+                bob.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let cb2 = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![1, 2]))],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(5_000_200_000),
+                bob.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let mut h2 = blk1.header.clone();
+        h2.prev_blockhash = blk1.block_hash();
+        h2.time = 1_750_000_150;
+        let blk2 = Block {
+            header: h2,
+            transactions: vec![cb2, spend],
+        };
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+
+        let sup_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/supply")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sup_resp.status(), StatusCode::OK);
+        let sup: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(sup_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sup["height"].as_u64(), Some(2));
+        assert_eq!(sup["mined_subsidy_sat"].as_u64(), Some(10_000_000_000));
+        assert_eq!(sup["adjustments"]["net_sat"].as_i64(), Some(0));
+        assert_eq!(sup["circulating_supply_sat"].as_u64(), Some(10_000_000_000));
+        assert_eq!(
+            sup["circulating_supply_firo"].as_str(),
+            Some("100.00000000")
+        );
+
+        let st_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let st: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(st_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(st["total_issued_sat"].as_u64(), Some(10_000_000_000));
+        assert_eq!(st["circulating_supply_sat"].as_u64(), Some(10_000_000_000));
+
+        let dash_resp = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let dash_html = String::from_utf8(
+            axum::body::to_bytes(dash_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(dash_html.contains("Circulating Supply"));
+        assert!(dash_html.contains("100.00"));
     }
 }

@@ -410,7 +410,7 @@ pub struct DailyStats {
     pub total_size_bytes: u64,
     /// Sum of fees in satoshis.
     pub total_fees_sat: u64,
-    /// Sum of coinbase issuance in satoshis.
+    /// Sum of net newly issued block subsidy in satoshis (`coinbase_value - fees`).
     pub issued_sat: u64,
     /// Number of Spark mint outputs on this day.
     pub spark_mints: u64,
@@ -431,9 +431,10 @@ pub struct BlockUndo {
     pub size: u32,
     /// Block tx count to subtract from `chart_daily`.
     pub tx_count: u32,
-    /// Block fees to subtract from `chart_daily`.
+    /// Block fees to subtract from `chart_daily` and compute net block subsidy on rollback.
     pub total_fees_sat: u64,
-    /// Block coinbase value to subtract from `chart_daily` / supply.
+    /// Raw block coinbase output value (subsidy + claimed fees); rollback subtracts
+    /// `coinbase_value_sat.saturating_sub(total_fees_sat)` from `chart_daily` and `total_issued_sat`.
     pub coinbase_value_sat: u64,
     /// Spark mints to subtract.
     pub spark_mints: u32,
@@ -464,7 +465,8 @@ pub struct ChainSummary {
     pub indexed_height: Option<u32>,
     /// Hash of the highest indexed block.
     pub indexed_hash: [u8; 32],
-    /// Cumulative coinbase issuance in satoshis across indexed blocks.
+    /// Cumulative net mined block subsidy in satoshis across indexed blocks
+    /// (`sum(coinbase_value - fees)`, excluding transaction fees).
     pub total_issued_sat: u64,
     /// Total indexed transactions.
     pub total_txs: u64,
@@ -478,6 +480,26 @@ pub struct ChainSummary {
     pub mn_total: u32,
     /// Active (non-PoSe-banned) masternodes in the verified list.
     pub mn_valid: u32,
+}
+
+/// Complete Firo coin supply breakdown combining mined block subsidy with Firo Core's
+/// `gettotalsupply` mainnet historical adjustments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SupplyBreakdown {
+    /// Highest indexed block height used to compute this snapshot (`None` before genesis).
+    pub indexed_height: Option<u32>,
+    /// Cumulative mined block subsidy in satoshis (`sum(coinbase_value - fees)`).
+    pub mined_issued_sat: u64,
+    /// Zerocoin forge imbalance adjustment (`+498,397 FIRO` on mainnet at/after block 157,000).
+    pub zerocoin_forge_sat: i64,
+    /// CVE-2018-17144 duplicate-input inflation (`+320,841.99803185 FIRO` on mainnet at/after block 293,526).
+    pub cve_2018_17144_sat: i64,
+    /// Provably unrecoverable burn (`-168,101.68037465 FIRO` on mainnet at/after block 343,318).
+    pub unrecoverable_burn_sat: i64,
+    /// Net historical adjustment in satoshis (`zerocoin_forge_sat + cve_2018_17144_sat + unrecoverable_burn_sat`).
+    pub net_adjustment_sat: i64,
+    /// Effective circulating supply in satoshis matching Firo Core's `gettotalsupply` RPC.
+    pub circulating_supply_sat: u64,
 }
 
 /// Persisted P2P node record stored in `crawler.redb`.

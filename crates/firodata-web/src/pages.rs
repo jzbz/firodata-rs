@@ -165,7 +165,7 @@ struct DashboardTemplate {
     best_height: String,
     best_era: &'static str,
     best_diff: String,
-    total_issued: String,
+    circulating_supply: String,
     total_txs: String,
     mn_valid: String,
     mn_total: String,
@@ -257,9 +257,14 @@ fn dashboard_blocking(state: &AppState) -> Response {
         None => String::new(),
     };
     let price_stale = price.as_deref().is_some_and(PriceSnapshot::is_stale);
+    let supply = firodata_db::supply_breakdown(
+        state.network,
+        summary.indexed_height,
+        summary.total_issued_sat,
+    );
     let market_cap_usd = firo_usd_num
-        .filter(|_| summary.total_issued_sat > 0)
-        .map(|u| fmt_sat_usd(summary.total_issued_sat, u));
+        .filter(|_| supply.circulating_supply_sat > 0)
+        .map(|u| fmt_sat_usd(supply.circulating_supply_sat, u));
     let mn_collateral_usd = firo_usd_num.map(|u| fmt_sat_usd(MASTERNODE_COLLATERAL_SAT, u));
 
     let tmpl = DashboardTemplate {
@@ -267,7 +272,7 @@ fn dashboard_blocking(state: &AppState) -> Response {
         best_height: tip.map_or_else(|| "—".into(), |h| fmt_int(u64::from(h))),
         best_era,
         best_diff,
-        total_issued: fmt_firo_short(summary.total_issued_sat),
+        circulating_supply: fmt_firo_short(supply.circulating_supply_sat),
         total_txs: fmt_int(summary.total_txs),
         mn_valid: fmt_int(u64::from(summary.mn_valid)),
         mn_total: fmt_int(u64::from(summary.mn_total)),

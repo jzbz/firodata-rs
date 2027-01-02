@@ -75,6 +75,7 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
         "endpoints": [
             { "method": "GET",  "path": "/api/v1",                      "description": "API endpoint index" },
             { "method": "GET",  "path": "/api/v1/status",               "description": "Chain, mempool, and network-map health summary" },
+            { "method": "GET",  "path": "/api/v1/supply",               "description": "Mined block subsidy, Firo Core gettotalsupply historical adjustments, and circulating supply" },
             { "method": "GET",  "path": "/api/v1/price",                "description": "Cached multi-source FIRO/USD and FIRO/BTC exchange rates" },
             { "method": "GET",  "path": "/api/v1/blocks",               "query": "from=<height>&limit=<1..100>", "description": "Paginated block summaries" },
             { "method": "GET",  "path": "/api/v1/block/{id}",           "description": "Block header metadata and txids (height, hash, or 'best')" },
@@ -127,10 +128,52 @@ pub async fn api_price(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
+/// `GET /api/v1/supply` — returns mined block subsidy, Firo Core `gettotalsupply`
+/// mainnet historical adjustments, and effective circulating supply.
+pub async fn api_supply(State(state): State<AppState>) -> Response {
+    run_blocking(move || {
+        let summary = state.store.chain_summary().unwrap_or_default();
+        let supply = firodata_db::supply_breakdown(
+            state.network,
+            summary.indexed_height,
+            summary.total_issued_sat,
+        );
+        let code = if summary.indexed_height.is_some() {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        (
+            code,
+            Json(json!({
+                "network": state.network.network_id(),
+                "height": supply.indexed_height,
+                "mined_subsidy_sat": supply.mined_issued_sat,
+                "mined_subsidy_firo": fmt_firo(supply.mined_issued_sat),
+                "adjustments": {
+                    "zerocoin_forge_sat": supply.zerocoin_forge_sat,
+                    "cve_2018_17144_sat": supply.cve_2018_17144_sat,
+                    "unrecoverable_burn_sat": supply.unrecoverable_burn_sat,
+                    "net_sat": supply.net_adjustment_sat,
+                },
+                "circulating_supply_sat": supply.circulating_supply_sat,
+                "circulating_supply_firo": fmt_firo(supply.circulating_supply_sat),
+            })),
+        )
+            .into_response()
+    })
+    .await
+}
+
 /// `GET /api/v1/status` — returns chain, mempool, and network-map health summary.
 pub async fn api_status(State(state): State<AppState>) -> Response {
     run_blocking(move || {
         let summary = state.store.chain_summary().unwrap_or_default();
+        let supply = firodata_db::supply_breakdown(
+            state.network,
+            summary.indexed_height,
+            summary.total_issued_sat,
+        );
         let sync = state.sync_status.load();
         let (mempool_txs, mempool_bytes) = state.mempool.stats();
         let net = state.crawler_snap.load();
@@ -153,6 +196,8 @@ pub async fn api_status(State(state): State<AppState>) -> Response {
                 "total_txs": summary.total_txs,
                 "total_issued_sat": summary.total_issued_sat,
                 "total_issued_firo": fmt_firo(summary.total_issued_sat),
+                "circulating_supply_sat": supply.circulating_supply_sat,
+                "circulating_supply_firo": fmt_firo(supply.circulating_supply_sat),
                 "spark_mints": summary.total_spark_mints,
                 "spark_spends": summary.total_spark_spends,
                 "masternodes_valid": summary.mn_valid,

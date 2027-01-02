@@ -18,8 +18,8 @@
     <div class="sub">{{ best_era }} · Diff {{ best_diff }}</div>
   </div>
   <div class="kpi">
-    <div class="label">Total Issued</div>
-    <div class="value">{{ total_issued }} <span class="text-muted" style="font-size:13px">FIRO</span></div>
+    <div class="label">Circulating Supply</div>
+    <div class="value">{{ circulating_supply }} <span class="text-muted" style="font-size:13px">FIRO</span></div>
     <div class="sub">{{ total_txs }} indexed transactions</div>
   </div>
   <div class="kpi">
@@ -56,7 +56,7 @@
   <div class="kpi">
     <div class="label">Market Cap</div>
     <div class="value">{% if let Some(mc) = market_cap_usd %}{{ mc }}{% else %}—{% endif %}</div>
-    <div class="sub">Based on {{ total_issued }} FIRO issued</div>
+    <div class="sub">Based on {{ circulating_supply }} FIRO supply</div>
   </div>
   {% endif %}
 </div>
