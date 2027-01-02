@@ -1704,76 +1704,34 @@ mod tests {
     }
 
     #[test]
-    fn opening_v1_schema_migrates_addr_txs_in_place_without_resync() {
-        let dir = tempdir().unwrap();
-        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0xaa; 20]), Network::Mainnet);
-        let bob = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0xbb; 20]), Network::Mainnet);
-        let alice_key = AddrKey::from_address(&alice);
-        let bob_key = AddrKey::from_address(&bob);
+    fn rejects_legacy_schema_versions_on_open_and_read_only_status() {
+        for legacy_ver in [1u32, 2u32] {
+            let dir = tempdir().unwrap();
+            {
+                let store =
+                    ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+                store.debug_set_schema_version(legacy_ver).unwrap();
+            }
 
-        let genesis = Block::genesis(Network::Mainnet);
-        let cb1 = make_coinbase(1, alice.script_pubkey(), 50_0000_0000);
-        let cb1_txid = cb1.txid();
-        let blk1 = make_block(&genesis, 1_750_000_000, vec![cb1]);
+            let open_err = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024)
+                .err()
+                .expect("legacy schema must fail fast on open");
+            assert!(
+                open_err.to_string().contains(&format!(
+                    "unsupported chain.redb schema version {legacy_ver} (expected 3)"
+                )),
+                "unexpected open error: {open_err}"
+            );
 
-        let cb2 = make_coinbase(2, bob.script_pubkey(), 50_0000_0000);
-        let cb2_txid = cb2.txid();
-        let spend = Transaction {
-            version: 2,
-            tx_type: TxType::Normal,
-            inputs: vec![TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new())],
-            outputs: vec![TxOut::new(
-                Amount::from_sat(49_9990_0000),
-                bob.script_pubkey(),
-            )],
-            lock_time: 0,
-            extra_payload: Vec::new(),
-        };
-        let spend_txid = spend.txid();
-        let blk2 = make_block(&blk1, 1_750_000_150, vec![cb2, spend]);
-
-        {
-            let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
-            store
-                .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
-                .unwrap();
-            store.debug_downgrade_to_v1_schema().unwrap();
-            assert!(store.debug_has_v1_addr_txs_table().unwrap());
+            let ro_err = ChainStore::read_status_read_only(dir.path(), Network::Mainnet)
+                .expect_err("legacy schema must fail fast on read-only status");
+            assert!(
+                ro_err.to_string().contains(&format!(
+                    "unsupported chain.redb schema version {legacy_ver} (expected 3)"
+                )),
+                "unexpected read-only error: {ro_err}"
+            );
         }
-
-        // Read-only status must work on unmigrated v1 DB without mutating it.
-        let ro_summary = ChainStore::read_status_read_only(dir.path(), Network::Mainnet).unwrap();
-        assert_eq!(ro_summary.indexed_height, Some(2));
-
-        // Opening the v1 store migrates `addr_txs` -> `addr_txs_v2` automatically in place.
-        let migrated = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
-        assert!(
-            !migrated.debug_has_v1_addr_txs_table().unwrap(),
-            "legacy v1 addr_txs table must be deleted after migration"
-        );
-        assert_eq!(
-            migrated.list_addr_txs(&alice_key, None, 10).unwrap(),
-            vec![
-                (2, 1, -50_0000_0000, spend_txid),
-                (1, 0, 50_0000_0000, cb1_txid),
-            ]
-        );
-        assert_eq!(
-            migrated.list_addr_txs(&bob_key, None, 10).unwrap(),
-            vec![
-                (2, 1, 49_9990_0000, spend_txid),
-                (2, 0, 50_0000_0000, cb2_txid),
-            ]
-        );
-        drop(migrated);
-
-        // Subsequent reopen works directly on schema v2.
-        let reopened = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
-        assert_eq!(reopened.chain_summary().unwrap().indexed_height, Some(2));
-        assert_eq!(
-            reopened.list_addr_txs(&alice_key, None, 10).unwrap().len(),
-            2
-        );
     }
 
     #[test]
@@ -1863,62 +1821,6 @@ mod tests {
             5_000_000_000
         );
         assert!(daily_after.iter().all(|(d, _)| *d != day2));
-    }
-
-    #[test]
-    fn backfill_supply_repairs_legacy_v1_db_and_is_idempotent() {
-        let dir = tempdir().unwrap();
-        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
-        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x33; 20]), Network::Mainnet);
-        let bob = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x44; 20]), Network::Mainnet);
-
-        let genesis = Block::genesis(Network::Mainnet);
-        let cb1 = make_coinbase(1, alice.script_pubkey(), 5_000_000_000);
-        let cb1_txid = cb1.txid();
-        let blk1 = make_block(&genesis, 1_750_000_000, vec![cb1]);
-
-        let spend1 = Transaction {
-            version: 2,
-            tx_type: TxType::Normal,
-            inputs: vec![TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new())],
-            outputs: vec![TxOut::new(
-                Amount::from_sat(4_995_000_000),
-                bob.script_pubkey(),
-            )],
-            lock_time: 0,
-            extra_payload: Vec::new(),
-        };
-        let cb2 = make_coinbase(2, bob.script_pubkey(), 5_005_000_000);
-        let blk2 = make_block(&blk1, 1_750_000_150, vec![cb2, spend1]);
-
-        store
-            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
-            .unwrap();
-
-        // Brand-new store is already marked at SUPPLY_VERSION, so backfill is a no-op.
-        assert!(!store.backfill_supply().unwrap());
-
-        let expected_summary = store.chain_summary().unwrap();
-        let expected_daily = store.list_daily_stats().unwrap();
-        assert_eq!(expected_summary.total_issued_sat, 10_000_000_000);
-
-        // Simulate a legacy pre-fix database where fees were counted into issued_sat.
-        store.debug_corrupt_supply_to_v1().unwrap();
-        assert_eq!(
-            store.chain_summary().unwrap().total_issued_sat,
-            10_005_000_000
-        );
-
-        let gen_before = store.write_generation();
-        assert!(store.backfill_supply().unwrap());
-        assert!(store.write_generation() > gen_before);
-        assert_eq!(store.chain_summary().unwrap(), expected_summary);
-        assert_eq!(store.list_daily_stats().unwrap(), expected_daily);
-
-        // Second invocation is an instant no-op.
-        let gen_after = store.write_generation();
-        assert!(!store.backfill_supply().unwrap());
-        assert_eq!(store.write_generation(), gen_after);
     }
 
     #[test]

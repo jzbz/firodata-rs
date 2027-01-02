@@ -276,11 +276,6 @@ async fn main() {
             }
         };
         if run_backfill {
-            match store.backfill_supply() {
-                Ok(true) => info!("repaired historical supply accounting in chain.redb"),
-                Ok(false) => {}
-                Err(e) => error!("failed repairing supply accounting: {e}"),
-            }
             match store.backfill_spark_names() {
                 Ok(0) => {}
                 Ok(n) => info!("backfilled {n} Spark Name update(s) from indexed Spark blocks"),
@@ -575,10 +570,6 @@ async fn main() {
         },
         Command::Rollback { to_height } => {
             let store = open_chain_store(true, false);
-            if let Err(e) = store.backfill_supply() {
-                error!("failed repairing supply accounting before rollback: {e}");
-                std::process::exit(1);
-            }
             let before = match store.chain_summary() {
                 Ok(s) => s,
                 Err(e) => {
