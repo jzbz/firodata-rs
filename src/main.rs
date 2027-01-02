@@ -575,6 +575,10 @@ async fn main() {
         },
         Command::Rollback { to_height } => {
             let store = open_chain_store(true, false);
+            if let Err(e) = store.backfill_supply() {
+                error!("failed repairing supply accounting before rollback: {e}");
+                std::process::exit(1);
+            }
             let before = match store.chain_summary() {
                 Ok(s) => s,
                 Err(e) => {

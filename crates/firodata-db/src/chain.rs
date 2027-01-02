@@ -1164,6 +1164,7 @@ impl ChainStore {
 
                         // 1. Spend transparent inputs against active UTXOs.
                         if !is_coinbase {
+                            let tx_spent_start = spent_utxos.len();
                             for (vin_usize, inp) in tx.inputs.iter().enumerate() {
                                 if inp.previous_output.is_null() {
                                     continue;
@@ -1198,6 +1199,16 @@ impl ChainStore {
                                     }
 
                                     spent_utxos.push((prev_txid, prev_vout, utxo));
+                                } else if prev_txid != [0u8; 32]
+                                    && let Some((_, _, dup_utxo)) = spent_utxos[tx_spent_start..]
+                                        .iter()
+                                        .find(|(t, v, _)| *t == prev_txid && *v == prev_vout)
+                                {
+                                    // Historical CVE-2018-17144 duplicate inputs within the same
+                                    // transaction (mainnet block 293,526): match Firo Core's
+                                    // `CCoinsViewCache::GetValueIn(tx)` for fee calculation
+                                    // without mutating UTXO/address accounting twice.
+                                    tx_in_sat = tx_in_sat.saturating_add(dup_utxo.value_sat);
                                 }
                             }
                         }

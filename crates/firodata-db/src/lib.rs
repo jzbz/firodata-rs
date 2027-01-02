@@ -1961,4 +1961,52 @@ mod tests {
             assert_eq!(b.circulating_supply_sat, mined);
         }
     }
+
+    #[test]
+    fn duplicate_input_tx_computes_exact_fee_without_double_spending_utxo() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x51; 20]), Network::Mainnet);
+        let bob = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x52; 20]), Network::Mainnet);
+        let genesis = Block::genesis(Network::Mainnet);
+
+        let cb1 = make_coinbase(1, alice.script_pubkey(), 5_000_000_000);
+        let cb1_txid = cb1.txid();
+        let blk1 = make_block(&genesis, 1_750_000_000, vec![cb1]);
+
+        // CVE-2018-17144 style tx: spends cb1:0 twice (total_in = 100 FIRO), outputs 99.99999033 FIRO
+        // leaving 967 sat fee claimed in cb2 (25.00000967 FIRO).
+        let dup_tx = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![
+                TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new()),
+                TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new()),
+            ],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(9_999_999_033),
+                bob.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let cb2 = make_coinbase(2, bob.script_pubkey(), 2_500_000_967);
+        let blk2 = make_block(&blk1, 1_750_000_150, vec![cb2, dup_tx]);
+
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+
+        let m2 = store.get_block_meta(2).unwrap().unwrap();
+        assert_eq!(m2.total_fees_sat, 967);
+        assert_eq!(m2.coinbase_value_sat, 2_500_000_967);
+        // Net minted: 50 FIRO (block 1) + 25 FIRO (block 2) = 75 FIRO exact.
+        assert_eq!(
+            store.chain_summary().unwrap().total_issued_sat,
+            7_500_000_000
+        );
+        // Rollback cleanly restores block 1 state.
+        let rb = store.rollback_to_height(1).unwrap();
+        assert_eq!(rb.total_issued_sat, 5_000_000_000);
+    }
 }
