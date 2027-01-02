@@ -257,7 +257,7 @@ async fn main() {
         ensure_open_files_limit();
     }
 
-    let open_chain_store = |log_open: bool, run_backfill: bool| -> Arc<ChainStore> {
+    let open_chain_store = |log_open: bool| -> Arc<ChainStore> {
         if log_open {
             info!(
                 "opening blockchain database at {} (cache={} MiB)",
@@ -265,7 +265,7 @@ async fn main() {
                 cli.cache_mb
             );
         }
-        let store = match ChainStore::open(&cli.data_dir, cli.network, cache_bytes) {
+        match ChainStore::open(&cli.data_dir, cli.network, cache_bytes) {
             Ok(s) => Arc::new(s),
             Err(e) => {
                 error!(
@@ -274,15 +274,7 @@ async fn main() {
                 );
                 std::process::exit(1);
             }
-        };
-        if run_backfill {
-            match store.backfill_spark_names() {
-                Ok(0) => {}
-                Ok(n) => info!("backfilled {n} Spark Name update(s) from indexed Spark blocks"),
-                Err(e) => error!("failed backfilling Spark Names: {e}"),
-            }
         }
-        store
     };
 
     match cli.command {
@@ -308,7 +300,7 @@ async fn main() {
             broadcast_rps,
             broadcast_burst,
         } => {
-            let store = open_chain_store(true, true);
+            let store = open_chain_store(true);
             let crawler_store = match CrawlerStore::open(&cli.data_dir) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
@@ -545,10 +537,17 @@ async fn main() {
                     s.total_issued_sat,
                 );
                 println!("total_txs:      {}", s.total_txs);
+                println!("utxos:          {}", s.live_utxo_count);
+                println!("funded_addrs:   {}", s.funded_address_count);
                 println!("total_issued:   {}", Amount::from_sat(s.total_issued_sat));
                 println!(
                     "circulating:    {}",
                     Amount::from_sat(supply.circulating_supply_sat)
+                );
+                println!(
+                    "spark_pool:     {} ({:.2}%)",
+                    Amount::from_sat(s.spark_pool_sat),
+                    s.spark_pool_percent(supply.circulating_supply_sat)
                 );
                 println!(
                     "spark:          {} mints / {} spends",
@@ -569,7 +568,7 @@ async fn main() {
             }
         },
         Command::Rollback { to_height } => {
-            let store = open_chain_store(true, false);
+            let store = open_chain_store(true);
             let before = match store.chain_summary() {
                 Ok(s) => s,
                 Err(e) => {
@@ -617,7 +616,7 @@ async fn main() {
             headers_only,
             once,
         } => {
-            let store = open_chain_store(true, true);
+            let store = open_chain_store(true);
             let mut cfg = SyncConfig::for_network(cli.network);
             cfg.connect_peers = connect_peers;
             cfg.max_height = max_height;

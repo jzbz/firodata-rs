@@ -5,14 +5,14 @@ Pure-Rust **Firo block explorer** and **live P2P network mapper** in a single se
 ## Features
 
 - **Unified Block Explorer & Network Map:**
-  - **Explorer:** Dashboard, paginated blocks (`Legacy`, `MTP`, `FiroPoW` era badges + ChainLock status), live mempool with InstantSend (`ISLOCK`), transactions (Transparent, Exchange `EXX…`, Spark Mint/Spend V1 & V2, Spark Names, and Evolution DIP3/LLMQ payloads), address balances/UTXOs/CSV export, Spark Names directory, verified Deterministic Masternode List & LLMQ quorums, server-rendered inline SVG charts, and Firo protocol tools (raw tx decoder, P2P raw tx broadcaster, signed message verifier).
+  - **Explorer:** Dashboard, paginated blocks (`Legacy`, `MTP`, `FiroPoW` era badges + ChainLock status), live mempool with InstantSend (`ISLOCK`), transactions (Transparent, Exchange `EXX…`, Spark Mint/Spend V1 & V2, Spark Names, and Evolution DIP3/LLMQ payloads), Spark Shielded Pool analytics (`/spark`), Rich List & 7-tier Wealth Distribution (`/richlist`), address balances/UTXOs/CSV export, Spark Names directory, verified Deterministic Masternode List & LLMQ quorums, server-rendered inline SVG charts, and Firo protocol tools (raw tx decoder, P2P raw tx broadcaster, signed message verifier).
   - **Network Map:** Live P2P crawler with dotted-continent equirectangular world map (zoom, pan, tooltips, and All / Masternodes / IPv4 / IPv6 layer toggles), Top Countries & ASNs, client user-agent breakdown, filterable node list, and per-node detail pages.
 - **100% Pure Rust, Zero External Daemons:**
   - Connects directly to the Firo P2P network via `firo-rs` (checkpoints + cached FiroPoW header verification + merkle verification + DIP4 `mnlistdiff` Masternode/LLMQ BLS12-381 verification).
   - Embedded `redb` (`chain.redb` + `crawler.redb`) plus pure-Rust LZ4-compressed flat block segments (`blocks/blk*.dat`) and a rolling 200-block `undo_log` for sub-millisecond reorg rollbacks.
   - All HTML templates (`askama`), CSS, native ES modules, SVG marks, and self-hosted SIL OFL fonts are compiled directly into the single release binary.
 - **API & Real-Time Feeds:**
-  - REST JSON API under `/api/v1/*` (including cached multi-source FIRO/USD and FIRO/BTC exchange rates at `/api/v1/price`), CSV downloads under `/download/address/{addr}.csv`, and live WebSocket stream at `/ws`.
+  - REST JSON API under `/api/v1/*` (including `/api/v1/spark`, `/api/v1/richlist`, and cached multi-source FIRO/USD and FIRO/BTC exchange rates at `/api/v1/price`), CSV downloads under `/download/address/{addr}.csv`, and live WebSocket stream at `/ws`.
   - Tiered per-IP token-bucket rate limiting, CSP, and security headers built in.
 
 ## Workspace Layout

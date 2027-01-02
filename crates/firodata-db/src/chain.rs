@@ -16,14 +16,17 @@ use firo_rs::spark::{
     SpendTransactionVersion,
 };
 use firo_rs::{Block, BlockHash, HeaderPow, Network, Transaction, TxType, Txid};
-use redb::{Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, Table, TableDefinition};
+use redb::{
+    Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table,
+    TableDefinition,
+};
 
 use crate::blobs::{BlockBlobStore, PreparedBlob};
 use crate::error::{DbError, Result};
 use crate::types::{
     AddrKey, AddrTotals, BlockMeta, BlockUndo, ChainSummary, DailyStats, HeaderMeta, MnRecord,
     PowEra, QuorumRecord, ScriptKind, SparkEvent, SparkEventKind, SparkNameRecord, SupplyBreakdown,
-    TxLoc, UtxoEntry,
+    TxLoc, UtxoEntry, WealthBracket,
 };
 
 /// Rolling number of recent blocks retained in `undo_log` for instant reorg rollback.
@@ -35,7 +38,6 @@ const META_KEY_SCHEMA: &str = "schema_version";
 const META_KEY_NETWORK: &str = "network";
 const META_KEY_SUMMARY: &str = "chain_summary";
 const META_KEY_MN_LIST_HASH: &str = "mn_list_hash";
-const META_KEY_SPARK_NAMES_BACKFILLED: &str = "spark_names_v2_backfilled";
 
 /// Mainnet block height at which Zerocoin mints and spends were permanently disabled
 /// (`nDisableZerocoinStartBlock` in Firo Core `src/chainparams.cpp`).
@@ -130,6 +132,7 @@ const HEADERS_BY_HEIGHT: TableDefinition<u32, &[u8]> = TableDefinition::new("hea
 const HEADER_HEIGHT_BY_HASH: TableDefinition<&[u8], u32> =
     TableDefinition::new("header_height_by_hash");
 const BLOCKS_BY_HEIGHT: TableDefinition<u32, &[u8]> = TableDefinition::new("blocks_by_height");
+const BLOCK_TXIDS: TableDefinition<u32, &[u8]> = TableDefinition::new("block_txids");
 const HEIGHT_BY_HASH: TableDefinition<&[u8], u32> = TableDefinition::new("height_by_hash");
 const TX_LOC: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tx_loc");
 type OutPointKey<'a> = (&'a [u8], u32);
@@ -137,7 +140,8 @@ const UTXOS: TableDefinition<OutPointKey<'_>, &[u8]> = TableDefinition::new("utx
 const SPENT_BY: TableDefinition<OutPointKey<'_>, OutPointKey<'_>> =
     TableDefinition::new("spent_by");
 const ADDR_SUMMARY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("addr_summary");
-const ADDR_TXS: TableDefinition<(&[u8], u32, u32), &[u8]> = TableDefinition::new("addr_txs_v2");
+const ADDR_BY_BALANCE: TableDefinition<(u64, &[u8]), ()> = TableDefinition::new("addr_by_balance");
+const ADDR_TXS: TableDefinition<(&[u8], u32, u32), i64> = TableDefinition::new("addr_txs");
 const ADDR_UTXOS: TableDefinition<(&[u8], &[u8], u32), u64> = TableDefinition::new("addr_utxos");
 const SPARK_EVENTS: TableDefinition<(u32, u32), &[u8]> = TableDefinition::new("spark_events");
 const SPARK_NAMES: TableDefinition<&str, &[u8]> = TableDefinition::new("spark_names");
@@ -151,23 +155,36 @@ fn spark_params() -> &'static SparkParams {
     PARAMS.get_or_init(SparkParams::default_params)
 }
 
-fn encode_addr_tx_val(delta: i64, txid: &[u8; 32]) -> [u8; 40] {
-    let mut out = [0u8; 40];
-    out[..8].copy_from_slice(&delta.to_le_bytes());
-    out[8..40].copy_from_slice(txid);
+fn pack_block_txids(txids: &[[u8; 32]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(txids.len().saturating_mul(32));
+    for txid in txids {
+        out.extend_from_slice(txid);
+    }
     out
 }
 
-fn decode_addr_tx_val(bytes: &[u8]) -> Result<(i64, Txid)> {
-    if bytes.len() != 40 {
+fn unpack_block_txids(bytes: &[u8]) -> Result<Vec<Txid>> {
+    let (chunks, remainder) = bytes.as_chunks::<32>();
+    if !remainder.is_empty() {
         return Err(DbError::Invariant(format!(
-            "corrupt addr_txs value length {} (expected 40)",
+            "corrupt block_txids payload length {} (not a multiple of 32)",
             bytes.len()
         )));
     }
-    let delta = i64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
-    let txid: [u8; 32] = bytes[8..40].try_into().expect("32 bytes");
-    Ok((delta, Txid::from_bytes(txid)))
+    Ok(chunks.iter().copied().map(Txid::from_bytes).collect())
+}
+
+fn txid_at_index(bytes: &[u8], height: u32, tx_index: u32) -> Result<Txid> {
+    let start = (tx_index as usize).saturating_mul(32);
+    let end = start.saturating_add(32);
+    let Some(slice) = bytes.get(start..end) else {
+        return Err(DbError::Invariant(format!(
+            "tx_index {tx_index} out of bounds for block_txids at height {height} ({} bytes)",
+            bytes.len()
+        )));
+    };
+    let arr: [u8; 32] = slice.try_into().expect("32 bytes");
+    Ok(Txid::from_bytes(arr))
 }
 
 fn encode<T: serde::Serialize>(val: &T) -> Result<Vec<u8>> {
@@ -255,6 +272,8 @@ struct BlockAddrDelta {
     tx_indices: Vec<u32>,
 }
 
+type WealthCache = RwLock<Option<(Option<u32>, [u8; 32], Arc<[WealthBracket; 7]>)>>;
+
 /// Embedded `redb` + LZ4-segment blockchain store.
 pub struct ChainStore {
     db: Database,
@@ -263,6 +282,7 @@ pub struct ChainStore {
     write_gen: AtomicU64,
     quorum_gen: AtomicU64,
     quorum_cache: RwLock<Option<(u64, Arc<[QuorumRecord]>)>>,
+    wealth_cache: WealthCache,
     /// Set whenever blocks are appended to `blocks/blkNNNNN.dat` without syncing, so any
     /// subsequent durable `redb` commit syncs blobs before persisting pointers.
     blobs_dirty: AtomicBool,
@@ -285,6 +305,7 @@ impl ChainStore {
             write_gen: AtomicU64::new(1),
             quorum_gen: AtomicU64::new(1),
             quorum_cache: RwLock::new(None),
+            wealth_cache: RwLock::new(None),
             blobs_dirty: AtomicBool::new(false),
         };
         store.init_tables()?;
@@ -439,11 +460,13 @@ impl ChainStore {
             let headers_tbl = txn.open_table(HEADERS_BY_HEIGHT)?;
             let _ = txn.open_table(HEADER_HEIGHT_BY_HASH)?;
             let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let _ = txn.open_table(BLOCK_TXIDS)?;
             let _ = txn.open_table(HEIGHT_BY_HASH)?;
             let _ = txn.open_table(TX_LOC)?;
             let _ = txn.open_table(UTXOS)?;
             let _ = txn.open_table(SPENT_BY)?;
             let _ = txn.open_table(ADDR_SUMMARY)?;
+            let _ = txn.open_table(ADDR_BY_BALANCE)?;
             let _ = txn.open_table(ADDR_TXS)?;
             let _ = txn.open_table(ADDR_UTXOS)?;
             let _ = txn.open_table(SPARK_EVENTS)?;
@@ -874,11 +897,13 @@ impl ChainStore {
             let final_summary = {
                 let mut meta_tbl = txn.open_table(META)?;
                 let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+                let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS)?;
                 let mut hash_tbl = txn.open_table(HEIGHT_BY_HASH)?;
                 let mut tx_loc_tbl = txn.open_table(TX_LOC)?;
                 let mut utxos_tbl = txn.open_table(UTXOS)?;
                 let mut spent_by_tbl = txn.open_table(SPENT_BY)?;
                 let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY)?;
+                let mut addr_by_balance_tbl = txn.open_table(ADDR_BY_BALANCE)?;
                 let mut addr_txs_tbl = txn.open_table(ADDR_TXS)?;
                 let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS)?;
                 let mut spark_events_tbl = txn.open_table(SPARK_EVENTS)?;
@@ -920,6 +945,11 @@ impl ChainStore {
                     let mut coinbase_value = 0u64;
                     let mut block_spark_mints = 0u32;
                     let mut block_spark_spends = 0u32;
+                    let mut block_spark_minted_sat = 0u64;
+                    let mut block_spark_unshielded_sat = 0u64;
+                    let mut block_spark_fees_sat = 0u64;
+                    let mut block_spark_coins = 0u32;
+                    let mut block_spark_tags = 0u32;
 
                     let mut created_txids = Vec::with_capacity(block.transactions.len());
                     let mut created_utxos = Vec::new();
@@ -994,6 +1024,7 @@ impl ChainStore {
                         let mut tx_spark_mint_count = 0u16;
                         let mut tx_spark_minted_sat = 0u64;
                         let mut tx_spark_smint_count = 0u16;
+                        let mut tx_non_spark_out_sat = 0u64;
 
                         for (vout_usize, out) in tx.outputs.iter().enumerate() {
                             let vout = vout_usize as u32;
@@ -1010,7 +1041,10 @@ impl ChainStore {
                                 ScriptKind::SparkSMint => {
                                     tx_spark_smint_count = tx_spark_smint_count.saturating_add(1);
                                 }
-                                _ => {}
+                                _ => {
+                                    tx_non_spark_out_sat =
+                                        tx_non_spark_out_sat.saturating_add(val_sat);
+                                }
                             }
 
                             // Skip provably unspendable outputs from the active UTXO table.
@@ -1063,7 +1097,7 @@ impl ChainStore {
                             });
                             overlay
                                 .addr_txs
-                                .insert_fresh((ak, *height, tx_index), (clamped, txid_bytes));
+                                .insert_fresh((ak, *height, tx_index), clamped);
                             block_addr_deltas
                                 .entry(ak)
                                 .or_default()
@@ -1117,13 +1151,28 @@ impl ChainStore {
                                     },
                                     coin_count: tx_spark_smint_count,
                                     tag_count,
-                                    minted_sat: 0,
-                                    transparent_out_sat: tx_out_sat,
+                                    minted_sat: tx_spark_minted_sat,
+                                    transparent_out_sat: tx_non_spark_out_sat,
                                     fee_sat,
                                 };
                                 overlay.spark_events.insert_fresh((*height, tx_index), ev);
                                 spark_event_indices.push(tx_index);
                                 block_spark_spends = block_spark_spends.saturating_add(1);
+                                block_spark_unshielded_sat =
+                                    block_spark_unshielded_sat.saturating_add(tx_non_spark_out_sat);
+                                block_spark_fees_sat = block_spark_fees_sat.saturating_add(fee_sat);
+                                block_spark_coins = block_spark_coins
+                                    .saturating_add(u32::from(tx_spark_smint_count));
+                                block_spark_tags =
+                                    block_spark_tags.saturating_add(u32::from(tag_count));
+                                if tx_spark_mint_count > 0 {
+                                    block_spark_mints = block_spark_mints
+                                        .saturating_add(u32::from(tx_spark_mint_count));
+                                    block_spark_minted_sat =
+                                        block_spark_minted_sat.saturating_add(tx_spark_minted_sat);
+                                    block_spark_coins = block_spark_coins
+                                        .saturating_add(u32::from(tx_spark_mint_count));
+                                }
 
                                 if let Some(name_data) = attached_name {
                                     apply_spark_name_update_staged(
@@ -1164,6 +1213,10 @@ impl ChainStore {
                                     overlay.spark_events.insert_fresh((*height, tx_index), ev);
                                     spark_event_indices.push(tx_index);
                                     block_spark_mints = block_spark_mints
+                                        .saturating_add(u32::from(tx_spark_mint_count));
+                                    block_spark_minted_sat =
+                                        block_spark_minted_sat.saturating_add(tx_spark_minted_sat);
+                                    block_spark_coins = block_spark_coins
                                         .saturating_add(u32::from(tx_spark_mint_count));
                                 }
                             }
@@ -1236,11 +1289,45 @@ impl ChainStore {
                     let block_tx_count = block_meta.tx_count;
                     overlay.blocks.insert_fresh(*height, block_meta);
                     overlay
+                        .block_txids
+                        .insert_fresh(*height, pack_block_txids(txids));
+                    overlay
                         .height_by_hash
                         .insert_fresh(block_hash_bytes, *height);
 
-                    // 6. Update UTC daily chart aggregates.
+                    // 6. Advance summary & update UTC daily chart aggregates.
                     let block_issued_sat = block_minted_sat(coinbase_value, block_total_fees);
+                    summary.indexed_height = Some(*height);
+                    summary.indexed_hash = block_hash_bytes;
+                    summary.total_issued_sat =
+                        summary.total_issued_sat.saturating_add(block_issued_sat);
+                    summary.total_txs = summary.total_txs.saturating_add(u64::from(block_tx_count));
+                    summary.total_spark_mints = summary
+                        .total_spark_mints
+                        .saturating_add(u64::from(block_spark_mints));
+                    summary.total_spark_spends = summary
+                        .total_spark_spends
+                        .saturating_add(u64::from(block_spark_spends));
+                    summary.total_spark_minted_sat = summary
+                        .total_spark_minted_sat
+                        .saturating_add(block_spark_minted_sat);
+                    summary.total_spark_unshielded_sat = summary
+                        .total_spark_unshielded_sat
+                        .saturating_add(block_spark_unshielded_sat);
+                    summary.total_spark_fees_sat = summary
+                        .total_spark_fees_sat
+                        .saturating_add(block_spark_fees_sat);
+                    summary.spark_pool_sat = summary
+                        .total_spark_minted_sat
+                        .saturating_sub(summary.total_spark_unshielded_sat)
+                        .saturating_sub(summary.total_spark_fees_sat);
+                    summary.total_spark_coins = summary
+                        .total_spark_coins
+                        .saturating_add(u64::from(block_spark_coins));
+                    summary.total_spark_tags = summary
+                        .total_spark_tags
+                        .saturating_add(u64::from(block_spark_tags));
+
                     let day = block.header.time / 86_400;
                     let mut daily: DailyStats = overlay
                         .chart_daily
@@ -1252,6 +1339,7 @@ impl ChainStore {
                         })?
                         .copied()
                         .unwrap_or_default();
+                    let prev_day_end_spark_pool_sat = daily.end_spark_pool_sat;
                     daily.block_count = daily.block_count.saturating_add(1);
                     daily.tx_count = daily.tx_count.saturating_add(u64::from(block_tx_count));
                     daily.total_size_bytes =
@@ -1264,6 +1352,15 @@ impl ChainStore {
                     daily.spark_spends = daily
                         .spark_spends
                         .saturating_add(u64::from(block_spark_spends));
+                    daily.spark_minted_sat = daily
+                        .spark_minted_sat
+                        .saturating_add(block_spark_minted_sat);
+                    daily.spark_unshielded_sat = daily
+                        .spark_unshielded_sat
+                        .saturating_add(block_spark_unshielded_sat);
+                    daily.spark_fees_sat =
+                        daily.spark_fees_sat.saturating_add(block_spark_fees_sat);
+                    daily.end_spark_pool_sat = summary.spark_pool_sat;
                     daily.last_bits = block.header.bits;
                     overlay.chart_daily.insert_any(day, daily);
 
@@ -1277,6 +1374,12 @@ impl ChainStore {
                         coinbase_value_sat: coinbase_value,
                         spark_mints: block_spark_mints,
                         spark_spends: block_spark_spends,
+                        spark_minted_sat: block_spark_minted_sat,
+                        spark_unshielded_sat: block_spark_unshielded_sat,
+                        spark_fees_sat: block_spark_fees_sat,
+                        spark_coins: block_spark_coins,
+                        spark_tags: block_spark_tags,
+                        prev_day_end_spark_pool_sat,
                         created_txids,
                         created_utxos,
                         spent_utxos,
@@ -1288,28 +1391,17 @@ impl ChainStore {
                     if let Some(prune_h) = height.checked_sub(MAX_UNDO_DEPTH) {
                         overlay.undo_log.remove_blind(prune_h);
                     }
-
-                    // 8. Advance summary.
-                    summary.indexed_height = Some(*height);
-                    summary.indexed_hash = block_hash_bytes;
-                    summary.total_issued_sat =
-                        summary.total_issued_sat.saturating_add(block_issued_sat);
-                    summary.total_txs = summary.total_txs.saturating_add(u64::from(block_tx_count));
-                    summary.total_spark_mints = summary
-                        .total_spark_mints
-                        .saturating_add(u64::from(block_spark_mints));
-                    summary.total_spark_spends = summary
-                        .total_spark_spends
-                        .saturating_add(u64::from(block_spark_spends));
                 }
 
                 overlay.flush(
                     &mut blocks_tbl,
+                    &mut block_txids_tbl,
                     &mut hash_tbl,
                     &mut tx_loc_tbl,
                     &mut utxos_tbl,
                     &mut spent_by_tbl,
                     &mut addr_summary_tbl,
+                    &mut addr_by_balance_tbl,
                     &mut addr_txs_tbl,
                     &mut addr_utxos_tbl,
                     &mut spark_events_tbl,
@@ -1317,6 +1409,8 @@ impl ChainStore {
                     &mut chart_daily_tbl,
                     &mut undo_tbl,
                 )?;
+                summary.live_utxo_count = utxos_tbl.len()?;
+                summary.funded_address_count = addr_by_balance_tbl.len()?;
                 let mut meta_scratch = Vec::with_capacity(256);
                 meta_tbl.insert(META_KEY_SUMMARY, encode_into(&summary, &mut meta_scratch)?)?;
                 summary
@@ -1343,11 +1437,13 @@ impl ChainStore {
         let final_summary = {
             let mut meta_tbl = txn.open_table(META)?;
             let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS)?;
             let mut hash_tbl = txn.open_table(HEIGHT_BY_HASH)?;
             let mut tx_loc_tbl = txn.open_table(TX_LOC)?;
             let mut utxos_tbl = txn.open_table(UTXOS)?;
             let mut spent_by_tbl = txn.open_table(SPENT_BY)?;
             let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY)?;
+            let mut addr_by_balance_tbl = txn.open_table(ADDR_BY_BALANCE)?;
             let mut addr_txs_tbl = txn.open_table(ADDR_TXS)?;
             let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS)?;
             let mut spark_events_tbl = txn.open_table(SPARK_EVENTS)?;
@@ -1383,8 +1479,9 @@ impl ChainStore {
                     )));
                 };
 
-                // Remove block metadata and hash index.
+                // Remove block metadata, packed txids, and hash index.
                 overlay.blocks.remove_blind(h);
+                overlay.block_txids.remove_blind(h);
                 overlay.height_by_hash.remove_blind(undo.block_hash);
 
                 // Remove transactions created by this block.
@@ -1486,6 +1583,13 @@ impl ChainStore {
                     daily.spark_spends = daily
                         .spark_spends
                         .saturating_sub(u64::from(undo.spark_spends));
+                    daily.spark_minted_sat =
+                        daily.spark_minted_sat.saturating_sub(undo.spark_minted_sat);
+                    daily.spark_unshielded_sat = daily
+                        .spark_unshielded_sat
+                        .saturating_sub(undo.spark_unshielded_sat);
+                    daily.spark_fees_sat = daily.spark_fees_sat.saturating_sub(undo.spark_fees_sat);
+                    daily.end_spark_pool_sat = undo.prev_day_end_spark_pool_sat;
                     if daily.block_count == 0 {
                         surviving_touched_days.remove(&undo.day);
                         overlay.chart_daily.remove_blind(undo.day);
@@ -1503,6 +1607,25 @@ impl ChainStore {
                 summary.total_spark_spends = summary
                     .total_spark_spends
                     .saturating_sub(u64::from(undo.spark_spends));
+                summary.total_spark_minted_sat = summary
+                    .total_spark_minted_sat
+                    .saturating_sub(undo.spark_minted_sat);
+                summary.total_spark_unshielded_sat = summary
+                    .total_spark_unshielded_sat
+                    .saturating_sub(undo.spark_unshielded_sat);
+                summary.total_spark_fees_sat = summary
+                    .total_spark_fees_sat
+                    .saturating_sub(undo.spark_fees_sat);
+                summary.spark_pool_sat = summary
+                    .total_spark_minted_sat
+                    .saturating_sub(summary.total_spark_unshielded_sat)
+                    .saturating_sub(summary.total_spark_fees_sat);
+                summary.total_spark_coins = summary
+                    .total_spark_coins
+                    .saturating_sub(u64::from(undo.spark_coins));
+                summary.total_spark_tags = summary
+                    .total_spark_tags
+                    .saturating_sub(u64::from(undo.spark_tags));
             }
 
             let new_tip_meta: BlockMeta = overlay
@@ -1518,11 +1641,13 @@ impl ChainStore {
                 })?;
             overlay.flush(
                 &mut blocks_tbl,
+                &mut block_txids_tbl,
                 &mut hash_tbl,
                 &mut tx_loc_tbl,
                 &mut utxos_tbl,
                 &mut spent_by_tbl,
                 &mut addr_summary_tbl,
+                &mut addr_by_balance_tbl,
                 &mut addr_txs_tbl,
                 &mut addr_utxos_tbl,
                 &mut spark_events_tbl,
@@ -1530,6 +1655,8 @@ impl ChainStore {
                 &mut chart_daily_tbl,
                 &mut undo_tbl,
             )?;
+            summary.live_utxo_count = utxos_tbl.len()?;
+            summary.funded_address_count = addr_by_balance_tbl.len()?;
 
             let tip_day = new_tip_meta.time / 86_400;
             if surviving_touched_days.remove(&tip_day) {
@@ -1901,6 +2028,16 @@ impl ChainStore {
         Ok(Some(self.blobs.read_block(meta.blob, self.network)?))
     }
 
+    /// Returns the ordered transaction IDs of block `height` directly from `block_txids`
+    /// without reading or decompressing the block blob.
+    pub fn get_block_txids(&self, height: u32) -> Result<Option<Vec<Txid>>> {
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(BLOCK_TXIDS)?;
+        tbl.get(height)?
+            .map(|v| unpack_block_txids(v.value()))
+            .transpose()
+    }
+
     /// Looks up transaction location and fee summary by `txid`.
     pub fn get_tx_loc(&self, txid: &Txid) -> Result<Option<TxLoc>> {
         let txn = self.db.begin_read()?;
@@ -2071,12 +2208,17 @@ impl ChainStore {
         before: Option<(u32, u32)>,
         limit: usize,
     ) -> Result<Vec<(u32, u32, i64, Txid)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let txn = self.db.begin_read()?;
         let tbl = txn.open_table(ADDR_TXS)?;
+        let txids_tbl = txn.open_table(BLOCK_TXIDS)?;
         let ak = addr_key.as_bytes().as_slice();
         let (max_h, max_i) = before.unwrap_or((u32::MAX, u32::MAX));
 
         let mut out = Vec::with_capacity(limit.min(256));
+        let mut block_txid_cache: HashMap<u32, Vec<u8>> = HashMap::new();
         let range = tbl.range((ak, 0u32, 0u32)..=(ak, max_h, max_i))?;
         for item in range.rev() {
             let (k, v) = item?;
@@ -2084,8 +2226,163 @@ impl ChainStore {
             if before == Some((h, idx)) {
                 continue;
             }
-            let (delta, txid) = decode_addr_tx_val(v.value())?;
-            out.push((h, idx, delta, txid));
+            let raw_txids = match block_txid_cache.entry(h) {
+                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let guard = txids_tbl.get(h)?.ok_or_else(|| {
+                        DbError::Invariant(format!(
+                            "missing block_txids entry for height {h} referenced by addr_txs"
+                        ))
+                    })?;
+                    vac.insert(guard.value().to_vec())
+                }
+            };
+            let txid = txid_at_index(raw_txids, h, idx)?;
+            out.push((h, idx, v.value(), txid));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists top funded addresses `(addr_key, AddrTotals)` ordered by descending unspent balance
+    /// from `addr_by_balance` (up to `limit`, strictly `balance_sat > 0`).
+    pub fn list_rich_addresses(&self, limit: usize) -> Result<Vec<(AddrKey, AddrTotals)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read()?;
+        let bal_tbl = txn.open_table(ADDR_BY_BALANCE)?;
+        let sum_tbl = txn.open_table(ADDR_SUMMARY)?;
+        let mut out = Vec::with_capacity(limit.min(500));
+        for item in bal_tbl.iter()?.rev() {
+            let (k, _) = item?;
+            let (bal, ak_bytes) = k.value();
+            let ak_arr: [u8; 21] = ak_bytes
+                .try_into()
+                .map_err(|_| DbError::Invariant("corrupt addr_by_balance key length".into()))?;
+            let ak = AddrKey(ak_arr);
+            let totals = sum_tbl
+                .get(ak_bytes)?
+                .map(|v| decode::<AddrTotals>(v.value()))
+                .transpose()?
+                .unwrap_or(AddrTotals {
+                    balance_sat: bal,
+                    ..AddrTotals::default()
+                });
+            out.push((ak, totals));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Computes the 7-tier transparent wealth distribution across all funded addresses,
+    /// cached per `(indexed_height, indexed_hash)`.
+    pub fn wealth_distribution_arc(&self) -> Result<Arc<[WealthBracket; 7]>> {
+        const TIERS: [(&str, u64, Option<u64>); 7] = [
+            ("< 1 FIRO", 0, Some(100_000_000)),
+            ("1 – 10 FIRO", 100_000_000, Some(1_000_000_000)),
+            ("10 – 100 FIRO", 1_000_000_000, Some(10_000_000_000)),
+            ("100 – 1,000 FIRO", 10_000_000_000, Some(100_000_000_000)),
+            (
+                "1,000 – 10,000 FIRO",
+                100_000_000_000,
+                Some(1_000_000_000_000),
+            ),
+            (
+                "10,000 – 100,000 FIRO",
+                1_000_000_000_000,
+                Some(10_000_000_000_000),
+            ),
+            ("≥ 100,000 FIRO", 10_000_000_000_000, None),
+        ];
+
+        let summary = self.chain_summary()?;
+        if let Ok(guard) = self.wealth_cache.read()
+            && let Some((ch, chash, ref cached)) = *guard
+            && ch == summary.indexed_height
+            && chash == summary.indexed_hash
+        {
+            return Ok(Arc::clone(cached));
+        }
+
+        let mut brackets: [WealthBracket; 7] = std::array::from_fn(|i| WealthBracket {
+            label: TIERS[i].0,
+            min_sat: TIERS[i].1,
+            max_sat_excl: TIERS[i].2,
+            address_count: 0,
+            balance_sat: 0,
+        });
+
+        let (snap_h, snap_hash) = {
+            let txn = self.db.begin_read()?;
+            let meta = txn.open_table(META)?;
+            let snap_sum: ChainSummary = meta
+                .get(META_KEY_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+            let bal_tbl = txn.open_table(ADDR_BY_BALANCE)?;
+            for item in bal_tbl.iter()? {
+                let (k, _) = item?;
+                let (bal, _) = k.value();
+                let idx = if bal < 100_000_000 {
+                    0
+                } else if bal < 1_000_000_000 {
+                    1
+                } else if bal < 10_000_000_000 {
+                    2
+                } else if bal < 100_000_000_000 {
+                    3
+                } else if bal < 1_000_000_000_000 {
+                    4
+                } else if bal < 10_000_000_000_000 {
+                    5
+                } else {
+                    6
+                };
+                brackets[idx].address_count = brackets[idx].address_count.saturating_add(1);
+                brackets[idx].balance_sat = brackets[idx].balance_sat.saturating_add(bal);
+            }
+            (snap_sum.indexed_height, snap_sum.indexed_hash)
+        };
+
+        let arc = Arc::new(brackets);
+        if let Ok(mut guard) = self.wealth_cache.write() {
+            *guard = Some((snap_h, snap_hash, Arc::clone(&arc)));
+        }
+        Ok(arc)
+    }
+
+    /// Returns the 7-tier transparent wealth distribution across all funded addresses.
+    pub fn wealth_distribution(&self) -> Result<[WealthBracket; 7]> {
+        Ok(*self.wealth_distribution_arc()?)
+    }
+
+    /// Lists indexed [`SparkEvent`] rows `(height, tx_index, SparkEvent)` in reverse
+    /// chronological order with keyset cursor pagination (`before = Some((height, tx_index))`).
+    pub fn list_spark_events(
+        &self,
+        before: Option<(u32, u32)>,
+        limit: usize,
+    ) -> Result<Vec<(u32, u32, SparkEvent)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(SPARK_EVENTS)?;
+        let (max_h, max_i) = before.unwrap_or((u32::MAX, u32::MAX));
+        let mut out = Vec::with_capacity(limit.min(256));
+        for item in tbl.range((0u32, 0u32)..=(max_h, max_i))?.rev() {
+            let (k, v) = item?;
+            let (h, idx) = k.value();
+            if before == Some((h, idx)) {
+                continue;
+            }
+            out.push((h, idx, decode(v.value())?));
             if out.len() >= limit {
                 break;
             }
@@ -2189,100 +2486,6 @@ impl ChainStore {
         ))
     }
 
-    /// One-time migration for already-synced databases: scans indexed Spark spend
-    /// events at or above [`spark_names_start_block`] from local block segments and
-    /// populates `spark_names` without re-syncing the chain.
-    ///
-    /// Returns the number of Spark Name updates applied (`0` if already backfilled
-    /// or no Spark Names exist yet).
-    pub fn backfill_spark_names(&self) -> Result<usize> {
-        let already_done = {
-            let txn = self.db.begin_read()?;
-            let meta = txn.open_table(META)?;
-            meta.get(META_KEY_SPARK_NAMES_BACKFILLED)?.is_some()
-        };
-        if already_done {
-            return Ok(0);
-        }
-
-        let summary = self.chain_summary()?;
-        let start_h = spark_names_start_block(self.network);
-        let Some(tip) = summary.indexed_height else {
-            self.mark_spark_names_backfilled()?;
-            return Ok(0);
-        };
-        if tip < start_h {
-            self.mark_spark_names_backfilled()?;
-            return Ok(0);
-        }
-
-        // Collect all (height, tx_index) pairs for Spark spend transactions >= start_h.
-        let mut spend_blocks: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        {
-            let txn = self.db.begin_read()?;
-            let tbl = txn.open_table(SPARK_EVENTS)?;
-            for item in tbl.range((start_h, 0u32)..=(tip, u32::MAX))? {
-                let (k, v) = item?;
-                let ev: SparkEvent = decode(v.value())?;
-                if matches!(ev.kind, SparkEventKind::SpendV1 | SparkEventKind::SpendV2) {
-                    let (height, tx_index) = k.value();
-                    spend_blocks.entry(height).or_default().push(tx_index);
-                }
-            }
-        }
-
-        let mut updates: Vec<(u32, [u8; 32], SparkNameTxData)> = Vec::new();
-        for (height, tx_indices) in spend_blocks {
-            let Some(block) = self.read_block(height)? else {
-                continue;
-            };
-            for tx_index in tx_indices {
-                if let Some(tx) = block.transactions.get(tx_index as usize)
-                    && let Some(name_data) = extract_spark_name_data(tx)
-                {
-                    updates.push((height, tx.txid().to_bytes(), name_data));
-                }
-            }
-        }
-
-        let applied = updates.len();
-        let txn = self.db.begin_write()?;
-        {
-            let mut spark_names_tbl = txn.open_table(SPARK_NAMES)?;
-            // Clear existing rows before replaying historical updates so already-indexed names
-            // do not have their `expires_height` doubled.
-            let old_names: Vec<String> = spark_names_tbl
-                .iter()?
-                .map(|r| r.map(|(k, _)| k.value().to_string()))
-                .collect::<std::result::Result<_, _>>()?;
-            for name in old_names {
-                spark_names_tbl.remove(name.as_str())?;
-            }
-            for (height, txid_bytes, name_data) in updates {
-                apply_spark_name_update(&mut spark_names_tbl, None, name_data, txid_bytes, height)?;
-            }
-            let mut meta = txn.open_table(META)?;
-            meta.insert(META_KEY_SPARK_NAMES_BACKFILLED, &[1u8][..])?;
-        }
-        self.sync_blobs_if_dirty()?;
-        txn.commit()?;
-        if applied > 0 {
-            self.bump_write_gen();
-        }
-        Ok(applied)
-    }
-
-    fn mark_spark_names_backfilled(&self) -> Result<()> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut meta = txn.open_table(META)?;
-            meta.insert(META_KEY_SPARK_NAMES_BACKFILLED, &[1u8][..])?;
-        }
-        self.sync_blobs_if_dirty()?;
-        txn.commit()?;
-        Ok(())
-    }
-
     #[cfg(test)]
     pub(crate) fn debug_dump_all_tables(&self) -> Result<TableDump> {
         let txn = self.db.begin_read()?;
@@ -2300,6 +2503,7 @@ impl ChainStore {
         for (name, def) in [
             ("headers_by_height", HEADERS_BY_HEIGHT),
             ("blocks_by_height", BLOCKS_BY_HEIGHT),
+            ("block_txids", BLOCK_TXIDS),
             ("chart_daily", CHART_DAILY),
             ("undo_log", UNDO_LOG),
         ] {
@@ -2335,6 +2539,19 @@ impl ChainStore {
                 rows.push((k.value().to_vec(), v.value().to_vec()));
             }
             out.insert(name, rows);
+        }
+        {
+            let tbl = txn.open_table(ADDR_BY_BALANCE)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, _) = item?;
+                let (bal, ak) = k.value();
+                let mut key_bytes = Vec::with_capacity(29);
+                key_bytes.extend_from_slice(&bal.to_be_bytes());
+                key_bytes.extend_from_slice(ak);
+                rows.push((key_bytes, Vec::new()));
+            }
+            out.insert("addr_by_balance", rows);
         }
         {
             let tbl = txn.open_table(UTXOS)?;
@@ -2376,7 +2593,7 @@ impl ChainStore {
                 key_bytes.extend_from_slice(ak);
                 key_bytes.extend_from_slice(&h.to_be_bytes());
                 key_bytes.extend_from_slice(&idx.to_be_bytes());
-                rows.push((key_bytes, v.value().to_vec()));
+                rows.push((key_bytes, v.value().to_le_bytes().to_vec()));
             }
             out.insert("addr_txs", rows);
         }
@@ -2659,12 +2876,13 @@ impl AddrMutations {
 #[derive(Default)]
 struct BatchOverlay {
     blocks: StagedTable<u32, BlockMeta>,
+    block_txids: StagedTable<u32, Vec<u8>>,
     height_by_hash: StagedTable<[u8; 32], u32>,
     tx_loc: StagedTable<[u8; 32], TxLoc>,
     utxos: StagedTable<([u8; 32], u32), UtxoEntry>,
     spent_by: StagedTable<([u8; 32], u32), ([u8; 32], u32)>,
     addr_mutations: BTreeMap<AddrKey, AddrMutations>,
-    addr_txs: StagedTable<(AddrKey, u32, u32), (i64, [u8; 32])>,
+    addr_txs: StagedTable<(AddrKey, u32, u32), i64>,
     addr_utxos: StagedTable<(AddrKey, [u8; 32], u32), u64>,
     spark_events: StagedTable<(u32, u32), SparkEvent>,
     spark_names: StagedTable<String, SparkNameRecord>,
@@ -2699,12 +2917,14 @@ impl BatchOverlay {
     fn flush(
         self,
         blocks_tbl: &mut Table<u32, &[u8]>,
+        block_txids_tbl: &mut Table<u32, &[u8]>,
         hash_tbl: &mut Table<&[u8], u32>,
         tx_loc_tbl: &mut Table<&[u8], &[u8]>,
         utxos_tbl: &mut Table<OutPointKey<'_>, &[u8]>,
         spent_by_tbl: &mut Table<OutPointKey<'_>, OutPointKey<'_>>,
         addr_summary_tbl: &mut Table<&[u8], &[u8]>,
-        addr_txs_tbl: &mut Table<(&[u8], u32, u32), &[u8]>,
+        addr_by_balance_tbl: &mut Table<(u64, &[u8]), ()>,
+        addr_txs_tbl: &mut Table<(&[u8], u32, u32), i64>,
         addr_utxos_tbl: &mut Table<(&[u8], &[u8], u32), u64>,
         spark_events_tbl: &mut Table<(u32, u32), &[u8]>,
         spark_names_tbl: &mut Table<&str, &[u8]>,
@@ -2719,6 +2939,17 @@ impl BatchOverlay {
                 }
                 EntryState::DirtyDelete => {
                     blocks_tbl.remove(h)?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for (h, state) in self.block_txids.entries {
+            match state {
+                EntryState::FreshInsert(v) | EntryState::DirtyUpdate(v) => {
+                    block_txids_tbl.insert(h, v.as_slice())?;
+                }
+                EntryState::DirtyDelete => {
+                    block_txids_tbl.remove(h)?;
                 }
                 EntryState::Absent | EntryState::Clean(_) => {}
             }
@@ -2771,31 +3002,48 @@ impl BatchOverlay {
                 EntryState::Absent | EntryState::Clean(_) => {}
             }
         }
+        let mut bal_removals: Vec<(u64, AddrKey)> = Vec::new();
+        let mut bal_inserts: Vec<(u64, AddrKey)> = Vec::new();
         for (ak, muts) in self.addr_mutations {
             let initial = addr_summary_tbl
                 .get(ak.as_bytes().as_slice())?
                 .map(|v| decode::<AddrTotals>(v.value()))
                 .transpose()?;
+            let old_bal = initial.map_or(0, |t| t.balance_sat);
             let had_initial = initial.is_some();
-            match muts.apply(initial) {
-                Some(totals) => {
-                    addr_summary_tbl.insert(
-                        ak.as_bytes().as_slice(),
-                        encode_into(&totals, &mut scratch)?,
-                    )?;
+            let new_bal = if let Some(totals) = muts.apply(initial) {
+                addr_summary_tbl.insert(
+                    ak.as_bytes().as_slice(),
+                    encode_into(&totals, &mut scratch)?,
+                )?;
+                totals.balance_sat
+            } else {
+                if had_initial {
+                    addr_summary_tbl.remove(ak.as_bytes().as_slice())?;
                 }
-                None => {
-                    if had_initial {
-                        addr_summary_tbl.remove(ak.as_bytes().as_slice())?;
-                    }
+                0
+            };
+            if old_bal != new_bal {
+                if old_bal > 0 {
+                    bal_removals.push((old_bal, ak));
+                }
+                if new_bal > 0 {
+                    bal_inserts.push((new_bal, ak));
                 }
             }
         }
+        bal_removals.sort_unstable();
+        for (bal, ak) in bal_removals {
+            addr_by_balance_tbl.remove((bal, ak.as_bytes().as_slice()))?;
+        }
+        bal_inserts.sort_unstable();
+        for (bal, ak) in bal_inserts {
+            addr_by_balance_tbl.insert((bal, ak.as_bytes().as_slice()), ())?;
+        }
         for ((ak, h, idx), state) in self.addr_txs.entries {
             match state {
-                EntryState::FreshInsert((delta, txid)) | EntryState::DirtyUpdate((delta, txid)) => {
-                    let encoded = encode_addr_tx_val(delta, &txid);
-                    addr_txs_tbl.insert((ak.as_bytes().as_slice(), h, idx), encoded.as_slice())?;
+                EntryState::FreshInsert(delta) | EntryState::DirtyUpdate(delta) => {
+                    addr_txs_tbl.insert((ak.as_bytes().as_slice(), h, idx), delta)?;
                 }
                 EntryState::DirtyDelete => {
                     addr_txs_tbl.remove((ak.as_bytes().as_slice(), h, idx))?;
@@ -2977,25 +3225,4 @@ fn decode_spark_name_tail(bytes: &[u8], require_canonical_end: bool) -> Option<S
     } else {
         None
     }
-}
-
-fn apply_spark_name_update(
-    spark_names_tbl: &mut redb::Table<'_, &str, &[u8]>,
-    mut undo_log: Option<&mut Vec<(String, Option<SparkNameRecord>)>>,
-    name_data: SparkNameTxData,
-    txid_bytes: [u8; 32],
-    height: u32,
-) -> Result<()> {
-    let key = name_data.name.to_ascii_lowercase();
-    let prev = spark_names_tbl
-        .get(key.as_str())?
-        .map(|v| decode::<SparkNameRecord>(v.value()))
-        .transpose()?;
-    if let Some(ref mut undo) = undo_log {
-        undo.push((key.clone(), prev.clone()));
-    }
-
-    let rec = next_spark_name_record(key.clone(), prev.as_ref(), name_data, txid_bytes, height);
-    spark_names_tbl.insert(key.as_str(), encode(&rec)?.as_slice())?;
-    Ok(())
 }

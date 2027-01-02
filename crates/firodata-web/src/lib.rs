@@ -64,6 +64,8 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/tx/{txid}", get(pages::tx_detail))
         .route("/address/{addr}", get(pages::address_page))
         .route("/download/address/{addr_csv}", get(pages::address_csv))
+        .route("/spark", get(pages::spark_page))
+        .route("/richlist", get(pages::richlist_page))
         .route("/names", get(pages::spark_names_page))
         .route("/masternodes", get(pages::masternodes_page))
         .route("/map", get(pages::map_page))
@@ -83,7 +85,9 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/api/v1/tx/{txid}", get(api::api_tx))
         .route("/api/v1/address/{addr}", get(api::api_address))
         .route("/api/v1/mempool", get(api::api_mempool))
+        .route("/api/v1/spark", get(api::api_spark))
         .route("/api/v1/spark/names", get(api::api_spark_names))
+        .route("/api/v1/richlist", get(api::api_richlist))
         .route("/api/v1/masternodes", get(api::api_masternodes))
         .route("/api/v1/quorums", get(api::api_quorums))
         .route("/api/v1/map/summary", get(api::api_map_summary))
@@ -184,6 +188,8 @@ mod tests {
             "/blocks",
             "/block/0",
             "/mempool",
+            "/spark",
+            "/richlist",
             "/names",
             "/masternodes",
             "/map",
@@ -194,6 +200,8 @@ mod tests {
             "/api/v1",
             "/api/v1/status",
             "/api/v1/supply",
+            "/api/v1/spark",
+            "/api/v1/richlist",
             "/api/v1/blocks",
             "/api/v1/block/0",
             "/api/v1/map/summary",
@@ -2506,5 +2514,325 @@ mod tests {
         .unwrap();
         assert!(dash_html.contains("Circulating Supply"));
         assert!(dash_html.contains("100.00"));
+    }
+
+    #[tokio::test]
+    async fn spark_and_richlist_pages_and_api_work_end_to_end() {
+        use std::collections::BTreeMap;
+
+        use firo_rs::primitives::script::Opcode;
+        use firo_rs::spark::{
+            BpPlusProof, ChaumProofV1, ChaumProofV2, GrootleProof, SchnorrProof, SparkPoint,
+            SpendTransaction, SpendTransactionVersion,
+        };
+        use firo_rs::{
+            Amount, OutPoint, PubkeyHash, ScriptBuf, Transaction, TransparentAddress, TxIn, TxOut,
+            TxType, Uint256,
+        };
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x11; 20]), Network::Mainnet);
+        let bob =
+            TransparentAddress::exchange(PubkeyHash::from_bytes([0x22; 20]), Network::Mainnet);
+        let genesis = Block::genesis(Network::Mainnet);
+
+        let cb1 = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![1, 1]))],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(200_0000_0000),
+                alice.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let cb1_txid = cb1.txid();
+        let mut h1 = genesis.header.clone();
+        h1.prev_blockhash = genesis.block_hash();
+        h1.time = 1_750_000_000;
+        let blk1 = Block {
+            header: h1,
+            transactions: vec![cb1],
+        };
+
+        let mut mint_script = vec![Opcode::OP_SPARKMINT.to_u8()];
+        mint_script.extend_from_slice(&[0x42; 33]);
+        let mint_tx = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new())],
+            outputs: vec![
+                TxOut::new(
+                    Amount::from_sat(80_0000_0000),
+                    ScriptBuf::from_bytes(mint_script),
+                ),
+                TxOut::new(Amount::from_sat(119_9900_0000), alice.script_pubkey()),
+            ],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let cb2 = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![1, 2]))],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(10_0000_0000),
+                alice.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let mut h2 = blk1.header.clone();
+        h2.prev_blockhash = blk1.block_hash();
+        h2.time = 1_750_000_150;
+        let blk2 = Block {
+            header: h2,
+            transactions: vec![cb2, mint_tx],
+        };
+
+        let spend_obj = SpendTransaction {
+            version: SpendTransactionVersion::V1,
+            expected_output_count: 1,
+            cover_set_sizes: BTreeMap::new(),
+            cover_set_representations: BTreeMap::new(),
+            out_coins: Vec::new(),
+            set_id_block_hash: BTreeMap::new(),
+            cover_set_ids: vec![0],
+            fee: 1_000_000,
+            vout: 0,
+            extension_commitment: Uint256::ZERO,
+            s1: vec![SparkPoint::GENERATOR],
+            c1: vec![SparkPoint::GENERATOR],
+            tags: vec![SparkPoint::GENERATOR],
+            grootle_proofs: vec![GrootleProof::default()],
+            chaum_proof_v1: ChaumProofV1::default(),
+            chaum_proof_v2: ChaumProofV2::default(),
+            balance_proof: SchnorrProof::default(),
+            range_proof: BpPlusProof::default(),
+        };
+        let mut spend_payload = Vec::new();
+        spend_obj.encode_payload(&mut spend_payload).unwrap();
+        let mut smint_script = vec![Opcode::OP_SPARKSMINT.to_u8()];
+        smint_script.extend_from_slice(&[0x55; 33]);
+        let spark_spend = Transaction {
+            version: 3,
+            tx_type: TxType::Spark,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new())],
+            outputs: vec![
+                TxOut::new(Amount::from_sat(0), ScriptBuf::from_bytes(smint_script)),
+                TxOut::new(Amount::from_sat(25_0000_0000), bob.script_pubkey()),
+            ],
+            lock_time: 0,
+            extra_payload: spend_payload,
+        };
+        let cb3 = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![1, 3]))],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(10_0000_0000),
+                alice.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let mut h3 = blk2.header.clone();
+        h3.prev_blockhash = blk2.block_hash();
+        h3.time = 1_750_086_400;
+        let blk3 = Block {
+            header: h3,
+            transactions: vec![cb3, spark_spend],
+        };
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2), (3, &blk3)])
+            .unwrap();
+
+        let (events_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            store,
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus {
+                network: "main".into(),
+                header_height: 3,
+                indexed_height: 3,
+                ..Default::default()
+            })),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            price: None,
+            events_tx,
+            shutdown: tokio::sync::watch::channel(false).1,
+            network: Network::Mainnet,
+        };
+        let app = build_router(state);
+
+        // /api/v1/spark + cursor pagination
+        let spark_json_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/spark?limit=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spark_json_resp.status(), StatusCode::OK);
+        let sp: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(spark_json_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sp["spark_pool_sat"].as_u64(), Some(54_9900_0000));
+        assert_eq!(sp["total_minted_sat"].as_u64(), Some(80_0000_0000));
+        assert_eq!(sp["total_unshielded_sat"].as_u64(), Some(25_0000_0000));
+        assert_eq!(sp["total_fees_sat"].as_u64(), Some(1_000_000));
+        assert_eq!(sp["events"].as_array().map(Vec::len), Some(1));
+        assert_eq!(sp["events"][0]["kind"].as_str(), Some("spend_v1"));
+        let cursor = sp["next_cursor"].as_str().expect("next_cursor");
+        let page2_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/spark?limit=5&before={cursor}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let sp2: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(page2_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sp2["events"].as_array().map(Vec::len), Some(1));
+        assert_eq!(sp2["events"][0]["kind"].as_str(), Some("mint"));
+
+        // /spark HTML page
+        let spark_html = String::from_utf8(
+            axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/spark")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(spark_html.contains("Spark Shielded Pool"));
+        assert!(spark_html.contains("54.99"));
+        assert!(spark_html.contains("Spend V1"));
+
+        // /api/v1/richlist + /richlist HTML
+        let rl_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/v1/richlist?limit=10")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rl_json["funded_address_count"].as_u64(), Some(2));
+        assert_eq!(rl_json["distribution"].as_array().map(Vec::len), Some(7));
+        let addrs = rl_json["addresses"].as_array().unwrap();
+        assert_eq!(addrs.len(), 2);
+        assert_eq!(
+            addrs[0]["address"].as_str(),
+            Some(alice.to_string().as_str())
+        );
+        assert_eq!(addrs[0]["balance_sat"].as_u64(), Some(139_9900_0000));
+        assert_eq!(addrs[1]["address"].as_str(), Some(bob.to_string().as_str()));
+        assert_eq!(addrs[1]["kind"].as_str(), Some("Exchange"));
+        assert_eq!(addrs[1]["balance_sat"].as_u64(), Some(25_0000_0000));
+
+        let rl_html = String::from_utf8(
+            axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/richlist")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(rl_html.contains("Rich List &amp; Wealth Distribution"));
+        assert!(rl_html.contains(&alice.to_string()));
+        assert!(rl_html.contains(&bob.to_string()));
+
+        // /api/v1/status includes spark_pool_sat, live_utxo_count, funded_address_count
+        let st: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/v1/status")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(st["spark_pool_sat"].as_u64(), Some(54_9900_0000));
+        assert_eq!(st["funded_address_count"].as_u64(), Some(2));
+        assert!(st["live_utxo_count"].as_u64().unwrap() >= 4);
+
+        // /api/v1/block/3 serves txids cleanly from block_txids
+        let blk_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.oneshot(
+                    Request::builder()
+                        .uri("/api/v1/block/3")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(blk_json["txids"].as_array().map(Vec::len), Some(2));
     }
 }

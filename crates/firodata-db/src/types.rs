@@ -315,6 +315,21 @@ pub struct AddrTotals {
     pub utxo_count: u64,
 }
 
+/// Aggregated wealth-distribution bucket over funded transparent addresses (`balance > 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct WealthBracket {
+    /// Human-readable tier label (e.g. `"100 – 1,000 FIRO"`).
+    pub label: &'static str,
+    /// Inclusive lower bound in satoshis.
+    pub min_sat: u64,
+    /// Exclusive upper bound in satoshis (`None` for the top tier).
+    pub max_sat_excl: Option<u64>,
+    /// Number of funded addresses in this tier.
+    pub address_count: u64,
+    /// Sum of unspent balances across addresses in this tier (satoshis).
+    pub balance_sat: u64,
+}
+
 /// Kind of Spark privacy transaction event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -416,6 +431,14 @@ pub struct DailyStats {
     pub spark_mints: u64,
     /// Number of Spark spend transactions on this day.
     pub spark_spends: u64,
+    /// Total transparent satoshis minted into the Spark shielded pool on this day (`OP_SPARKMINT`).
+    pub spark_minted_sat: u64,
+    /// Total satoshis unshielded from the Spark pool to transparent outputs on this day.
+    pub spark_unshielded_sat: u64,
+    /// Total Spark spend fees paid out of the Spark shielded pool on this day.
+    pub spark_fees_sat: u64,
+    /// Net Spark shielded pool balance in satoshis as of the latest block on this day.
+    pub end_spark_pool_sat: u64,
     /// Last block's compact target bits (`nBits`) for difficulty charts.
     pub last_bits: u32,
 }
@@ -440,6 +463,18 @@ pub struct BlockUndo {
     pub spark_mints: u32,
     /// Spark spends to subtract.
     pub spark_spends: u32,
+    /// Transparent satoshis minted into Spark in this block (`OP_SPARKMINT`).
+    pub spark_minted_sat: u64,
+    /// Satoshis unshielded from Spark to transparent outputs in this block.
+    pub spark_unshielded_sat: u64,
+    /// Spark spend fees exiting the Spark pool in this block.
+    pub spark_fees_sat: u64,
+    /// Total Spark output coins (`OP_SPARKMINT` + `OP_SPARKSMINT`) created in this block.
+    pub spark_coins: u32,
+    /// Total Spark spend tags revealed in this block.
+    pub spark_tags: u32,
+    /// Previous `end_spark_pool_sat` on `day` before this block was applied.
+    pub prev_day_end_spark_pool_sat: u64,
     /// Txids created in this block (to remove from `tx_loc`).
     pub created_txids: Vec<[u8; 32]>,
     /// Outpoints created in this block (to remove from `utxos` and `addr_utxos`).
@@ -474,12 +509,43 @@ pub struct ChainSummary {
     pub total_spark_mints: u64,
     /// Total Spark spend transactions indexed.
     pub total_spark_spends: u64,
+    /// Net Spark shielded pool balance in satoshis
+    /// (`total_spark_minted_sat - total_spark_unshielded_sat - total_spark_fees_sat`).
+    pub spark_pool_sat: u64,
+    /// Cumulative transparent satoshis minted into Spark (`OP_SPARKMINT`).
+    pub total_spark_minted_sat: u64,
+    /// Cumulative satoshis unshielded from Spark to transparent outputs.
+    pub total_spark_unshielded_sat: u64,
+    /// Cumulative Spark spend fees paid out of the Spark shielded pool.
+    pub total_spark_fees_sat: u64,
+    /// Cumulative Spark output coins created (`OP_SPARKMINT` + `OP_SPARKSMINT`).
+    pub total_spark_coins: u64,
+    /// Cumulative Spark spend tags revealed across Spark V1/V2 spends.
+    pub total_spark_tags: u64,
+    /// Active unspent transaction outputs in `utxos`.
+    pub live_utxo_count: u64,
+    /// Transparent/Exchange addresses currently holding a positive balance (`balance_sat > 0`).
+    pub funded_address_count: u64,
     /// Block height at which the stored masternode list was verified.
     pub mn_list_height: Option<u32>,
     /// Total masternodes in the verified list.
     pub mn_total: u32,
     /// Active (non-PoSe-banned) masternodes in the verified list.
     pub mn_valid: u32,
+}
+
+impl ChainSummary {
+    /// Percentage of `circulating_supply_sat` currently held inside the Spark shielded pool
+    /// (`0.0` if `circulating_supply_sat == 0`).
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn spark_pool_percent(&self, circulating_supply_sat: u64) -> f64 {
+        if circulating_supply_sat == 0 {
+            0.0
+        } else {
+            (self.spark_pool_sat as f64) * 100.0 / (circulating_supply_sat as f64)
+        }
+    }
 }
 
 /// Complete Firo coin supply breakdown combining mined block subsidy with Firo Core's

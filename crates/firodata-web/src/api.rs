@@ -15,8 +15,8 @@ use axum::{Extension, Json};
 use base64::Engine as _;
 use firo_rs::crypto::verify_message;
 use firo_rs::primitives::encoding::{deserialize, serialized_size};
-use firo_rs::{BlockHash, Transaction, TransparentAddress, Txid};
-use firodata_db::AddrKey;
+use firo_rs::{BlockHash, Transaction, TransparentAddress, TransparentAddressKind, Txid};
+use firodata_db::{AddrKey, SparkEventKind};
 use firodata_sync::live::MAX_BROADCAST_TX_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -82,7 +82,9 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
             { "method": "GET",  "path": "/api/v1/tx/{txid}",            "description": "Confirmed or mempool transaction details and decoded payload" },
             { "method": "GET",  "path": "/api/v1/address/{addr}",       "description": "Address totals and up to 200 UTXOs" },
             { "method": "GET",  "path": "/api/v1/mempool",              "description": "Live mempool snapshot and InstantSend locks" },
+            { "method": "GET",  "path": "/api/v1/spark",                "query": "before=<h:idx>&limit=<1..100>", "description": "Spark shielded pool balance, flows, daily series, and paginated recent events" },
             { "method": "GET",  "path": "/api/v1/spark/names",          "description": "Registered Spark Names directory" },
+            { "method": "GET",  "path": "/api/v1/richlist",             "query": "limit=<1..500>", "description": "Transparent balance distribution and top funded addresses" },
             { "method": "GET",  "path": "/api/v1/masternodes",          "description": "Verified Deterministic Masternode List" },
             { "method": "GET",  "path": "/api/v1/quorums",              "description": "Verified LLMQ quorums" },
             { "method": "GET",  "path": "/api/v1/charts",               "description": "Daily chain statistics time series" },
@@ -165,6 +167,39 @@ pub async fn api_supply(State(state): State<AppState>) -> Response {
     .await
 }
 
+#[derive(Serialize)]
+struct ApiStatusResponse {
+    network: &'static str,
+    version: &'static str,
+    syncing: bool,
+    header_height: Option<u32>,
+    indexed_height: Option<u32>,
+    indexed_hash: String,
+    total_txs: u64,
+    live_utxo_count: u64,
+    funded_address_count: u64,
+    total_issued_sat: u64,
+    total_issued_firo: String,
+    circulating_supply_sat: u64,
+    circulating_supply_firo: String,
+    spark_pool_sat: u64,
+    spark_pool_firo: String,
+    spark_pool_percent: f64,
+    spark_minted_sat: u64,
+    spark_unshielded_sat: u64,
+    spark_fees_sat: u64,
+    spark_coins: u64,
+    spark_tags: u64,
+    spark_mints: u64,
+    spark_spends: u64,
+    masternodes_valid: u32,
+    masternodes_total: u32,
+    mempool_txs: usize,
+    mempool_bytes: usize,
+    reachable_nodes: usize,
+    discovered_nodes: usize,
+}
+
 /// `GET /api/v1/status` — returns chain, mempool, and network-map health summary.
 pub async fn api_status(State(state): State<AppState>) -> Response {
     run_blocking(move || {
@@ -186,27 +221,37 @@ pub async fn api_status(State(state): State<AppState>) -> Response {
 
         (
             code,
-            Json(json!({
-                "network": state.network.network_id(),
-                "version": env!("CARGO_PKG_VERSION"),
-                "syncing": sync.syncing,
-                "header_height": summary.header_height,
-                "indexed_height": summary.indexed_height,
-                "indexed_hash": BlockHash::from_bytes(summary.indexed_hash).to_string(),
-                "total_txs": summary.total_txs,
-                "total_issued_sat": summary.total_issued_sat,
-                "total_issued_firo": fmt_firo(summary.total_issued_sat),
-                "circulating_supply_sat": supply.circulating_supply_sat,
-                "circulating_supply_firo": fmt_firo(supply.circulating_supply_sat),
-                "spark_mints": summary.total_spark_mints,
-                "spark_spends": summary.total_spark_spends,
-                "masternodes_valid": summary.mn_valid,
-                "masternodes_total": summary.mn_total,
-                "mempool_txs": mempool_txs,
-                "mempool_bytes": mempool_bytes,
-                "reachable_nodes": net.summary.total_reachable,
-                "discovered_nodes": net.summary.total_discovered,
-            })),
+            Json(ApiStatusResponse {
+                network: state.network.network_id(),
+                version: env!("CARGO_PKG_VERSION"),
+                syncing: sync.syncing,
+                header_height: summary.header_height,
+                indexed_height: summary.indexed_height,
+                indexed_hash: BlockHash::from_bytes(summary.indexed_hash).to_string(),
+                total_txs: summary.total_txs,
+                live_utxo_count: summary.live_utxo_count,
+                funded_address_count: summary.funded_address_count,
+                total_issued_sat: summary.total_issued_sat,
+                total_issued_firo: fmt_firo(summary.total_issued_sat),
+                circulating_supply_sat: supply.circulating_supply_sat,
+                circulating_supply_firo: fmt_firo(supply.circulating_supply_sat),
+                spark_pool_sat: summary.spark_pool_sat,
+                spark_pool_firo: fmt_firo(summary.spark_pool_sat),
+                spark_pool_percent: summary.spark_pool_percent(supply.circulating_supply_sat),
+                spark_minted_sat: summary.total_spark_minted_sat,
+                spark_unshielded_sat: summary.total_spark_unshielded_sat,
+                spark_fees_sat: summary.total_spark_fees_sat,
+                spark_coins: summary.total_spark_coins,
+                spark_tags: summary.total_spark_tags,
+                spark_mints: summary.total_spark_mints,
+                spark_spends: summary.total_spark_spends,
+                masternodes_valid: summary.mn_valid,
+                masternodes_total: summary.mn_total,
+                mempool_txs,
+                mempool_bytes,
+                reachable_nodes: net.summary.total_reachable,
+                discovered_nodes: net.summary.total_discovered,
+            }),
         )
             .into_response()
     })
@@ -293,15 +338,10 @@ pub async fn api_block(State(state): State<AppState>, Path(id): Path<String>) ->
         };
         let txids: Vec<String> = state
             .store
-            .read_block(m.height)
+            .get_block_txids(m.height)
             .ok()
             .flatten()
-            .map_or_default(|b| {
-                b.transactions
-                    .iter()
-                    .map(|t| t.txid().to_string())
-                    .collect()
-            });
+            .map_or_default(|ids| ids.into_iter().map(|t| t.to_string()).collect());
 
         Json(json!({
             "height": m.height,
@@ -433,6 +473,201 @@ pub async fn api_mempool(
         return json_bytes_response(bytes);
     }
     run_blocking(move || json_bytes_response(caches.mempool_api_json(&snap))).await
+}
+
+#[derive(Deserialize)]
+pub struct ApiSparkQuery {
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+/// `GET /api/v1/spark` — Spark shielded pool summary, daily flows, and paginated recent events.
+pub async fn api_spark(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+    Query(q): Query<ApiSparkQuery>,
+) -> Response {
+    run_blocking(move || {
+        let limit = q.limit.unwrap_or(50).clamp(1, 100);
+        let before = q.before.as_deref().and_then(|s| {
+            let (a, b) = s.split_once(':')?;
+            Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
+        });
+        let summary = state.store.chain_summary().unwrap_or_default();
+        let supply = firodata_db::supply_breakdown(
+            state.network,
+            summary.indexed_height,
+            summary.total_issued_sat,
+        );
+        let daily_all = caches.daily_stats(&state.store);
+        let daily: Vec<_> = daily_all
+            .iter()
+            .filter(|(_, d)| {
+                d.spark_mints > 0
+                    || d.spark_spends > 0
+                    || d.spark_minted_sat > 0
+                    || d.spark_unshielded_sat > 0
+                    || d.end_spark_pool_sat > 0
+            })
+            .map(|(day, d)| {
+                json!({
+                    "day": day,
+                    "spark_mints": d.spark_mints,
+                    "spark_spends": d.spark_spends,
+                    "spark_minted_sat": d.spark_minted_sat,
+                    "spark_unshielded_sat": d.spark_unshielded_sat,
+                    "spark_fees_sat": d.spark_fees_sat,
+                    "end_spark_pool_sat": d.end_spark_pool_sat,
+                })
+            })
+            .collect();
+
+        let raw_events = state
+            .store
+            .list_spark_events(before, limit)
+            .unwrap_or_default();
+        let next_cursor = if raw_events.len() == limit {
+            raw_events.last().map(|(h, idx, _)| format!("{h}:{idx}"))
+        } else {
+            None
+        };
+        let events: Vec<_> = raw_events
+            .into_iter()
+            .map(|(height, tx_index, ev)| {
+                let kind = match ev.kind {
+                    SparkEventKind::Mint => "mint",
+                    SparkEventKind::SpendV1 => "spend_v1",
+                    SparkEventKind::SpendV2 => "spend_v2",
+                };
+                json!({
+                    "height": height,
+                    "tx_index": tx_index,
+                    "txid": Txid::from_bytes(ev.txid).to_string(),
+                    "kind": kind,
+                    "coin_count": ev.coin_count,
+                    "tag_count": ev.tag_count,
+                    "minted_sat": ev.minted_sat,
+                    "minted_firo": fmt_firo(ev.minted_sat),
+                    "transparent_out_sat": ev.transparent_out_sat,
+                    "transparent_out_firo": fmt_firo(ev.transparent_out_sat),
+                    "fee_sat": ev.fee_sat,
+                    "fee_firo": fmt_firo(ev.fee_sat),
+                })
+            })
+            .collect();
+
+        Json(json!({
+            "height": summary.indexed_height,
+            "spark_pool_sat": summary.spark_pool_sat,
+            "spark_pool_firo": fmt_firo(summary.spark_pool_sat),
+            "spark_pool_percent": summary.spark_pool_percent(supply.circulating_supply_sat),
+            "circulating_supply_sat": supply.circulating_supply_sat,
+            "total_minted_sat": summary.total_spark_minted_sat,
+            "total_minted_firo": fmt_firo(summary.total_spark_minted_sat),
+            "total_unshielded_sat": summary.total_spark_unshielded_sat,
+            "total_unshielded_firo": fmt_firo(summary.total_spark_unshielded_sat),
+            "total_fees_sat": summary.total_spark_fees_sat,
+            "total_fees_firo": fmt_firo(summary.total_spark_fees_sat),
+            "total_mints": summary.total_spark_mints,
+            "total_spends": summary.total_spark_spends,
+            "total_coins": summary.total_spark_coins,
+            "total_tags": summary.total_spark_tags,
+            "daily": daily,
+            "events": events,
+            "next_cursor": next_cursor,
+        }))
+        .into_response()
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct ApiRichlistQuery {
+    limit: Option<usize>,
+}
+
+/// `GET /api/v1/richlist` — transparent wealth distribution and top funded Firo addresses.
+#[allow(clippy::cast_precision_loss)]
+pub async fn api_richlist(
+    State(state): State<AppState>,
+    Query(q): Query<ApiRichlistQuery>,
+) -> Response {
+    run_blocking(move || {
+        let limit = q.limit.unwrap_or(100).clamp(1, 500);
+        let summary = state.store.chain_summary().unwrap_or_default();
+        let supply = firodata_db::supply_breakdown(
+            state.network,
+            summary.indexed_height,
+            summary.total_issued_sat,
+        );
+        let brackets = state
+            .store
+            .wealth_distribution_arc()
+            .unwrap_or_else(|_| Arc::new(Default::default()));
+        let top = state.store.list_rich_addresses(limit).unwrap_or_default();
+
+        let pct = |sat: u64| -> f64 {
+            if supply.circulating_supply_sat == 0 {
+                0.0
+            } else {
+                (sat as f64) * 100.0 / (supply.circulating_supply_sat as f64)
+            }
+        };
+
+        let distribution: Vec<_> = brackets
+            .iter()
+            .map(|b| {
+                json!({
+                    "label": b.label,
+                    "min_sat": b.min_sat,
+                    "max_sat_excl": b.max_sat_excl,
+                    "address_count": b.address_count,
+                    "balance_sat": b.balance_sat,
+                    "balance_firo": fmt_firo(b.balance_sat),
+                    "supply_percent": pct(b.balance_sat),
+                })
+            })
+            .collect();
+
+        let addresses: Vec<_> = top
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, (ak, totals))| {
+                let addr = ak.to_address(state.network)?;
+                let kind = match addr.kind() {
+                    TransparentAddressKind::P2pkh(_) => "P2PKH",
+                    TransparentAddressKind::P2sh(_) => "P2SH",
+                    TransparentAddressKind::Exchange(_) => "Exchange",
+                };
+                Some(json!({
+                    "rank": i + 1,
+                    "address": addr.to_string(),
+                    "kind": kind,
+                    "balance_sat": totals.balance_sat,
+                    "balance_firo": fmt_firo(totals.balance_sat),
+                    "supply_percent": pct(totals.balance_sat),
+                    "received_sat": totals.received_sat,
+                    "spent_sat": totals.spent_sat,
+                    "tx_count": totals.tx_count,
+                    "utxo_count": totals.utxo_count,
+                }))
+            })
+            .collect();
+
+        Json(json!({
+            "height": summary.indexed_height,
+            "circulating_supply_sat": supply.circulating_supply_sat,
+            "circulating_supply_firo": fmt_firo(supply.circulating_supply_sat),
+            "spark_pool_sat": summary.spark_pool_sat,
+            "spark_pool_firo": fmt_firo(summary.spark_pool_sat),
+            "live_utxo_count": summary.live_utxo_count,
+            "funded_address_count": summary.funded_address_count,
+            "distribution": distribution,
+            "addresses": addresses,
+        }))
+        .into_response()
+    })
+    .await
 }
 
 /// `GET /api/v1/spark/names`

@@ -18,7 +18,7 @@ pub use error::{DbError, Result};
 pub use types::{
     AddrKey, AddrTotals, BlockBlobPtr, BlockMeta, BlockUndo, ChainSummary, CrawledNode, DailyStats,
     GeoRecord, HeaderMeta, MnRecord, PowEra, QuorumRecord, ScriptKind, SparkEvent, SparkEventKind,
-    SparkNameRecord, SupplyBreakdown, TxLoc, UtxoEntry,
+    SparkNameRecord, SupplyBreakdown, TxLoc, UtxoEntry, WealthBracket,
 };
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -1558,7 +1558,7 @@ mod tests {
     }
 
     #[test]
-    fn backfill_spark_names_is_idempotent_and_expiry_boundary_is_strict() {
+    fn spark_name_expiry_boundary_is_strict() {
         use firo_rs::Uint256;
         use firo_rs::primitives::encoding::Encodable;
         use firo_rs::spark::{SparkNameOperation, SparkNameTxData};
@@ -1603,13 +1603,6 @@ mod tests {
             !is_spark_name_active(&rec, 101),
             "Spark Name expires at height == expires_height per Firo Core"
         );
-
-        // Repeated backfill runs must clear & rebuild identically without extending expires_height.
-        store.backfill_spark_names().unwrap();
-        store.backfill_spark_names().unwrap();
-        let after = store.get_spark_name("alice").unwrap().unwrap();
-        assert_eq!(after.expires_height, 101);
-        assert_eq!(after, rec);
     }
 
     #[test]
@@ -1910,5 +1903,235 @@ mod tests {
         // Rollback cleanly restores block 1 state.
         let rb = store.rollback_to_height(1).unwrap();
         assert_eq!(rb.total_issued_sat, 5_000_000_000);
+    }
+
+    #[test]
+    fn spark_pool_rich_list_wealth_distribution_and_block_txids_survive_rollback() {
+        use std::collections::BTreeMap;
+
+        use firo_rs::Uint256;
+        use firo_rs::primitives::script::Opcode;
+        use firo_rs::spark::{
+            BpPlusProof, ChaumProofV1, ChaumProofV2, GrootleProof, SchnorrProof, SparkPoint,
+            SpendTransaction, SpendTransactionVersion,
+        };
+
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x11; 20]), Network::Mainnet);
+        let bob =
+            TransparentAddress::exchange(PubkeyHash::from_bytes([0x22; 20]), Network::Mainnet);
+        let carol = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x33; 20]), Network::Mainnet);
+        let ak_alice = AddrKey::from_address(&alice);
+        let ak_bob = AddrKey::from_address(&bob);
+        let ak_carol = AddrKey::from_address(&carol);
+
+        let dir_single = tempdir().unwrap();
+        let dir_batch = tempdir().unwrap();
+        let store =
+            ChainStore::open(dir_single.path(), Network::Mainnet, 16 * 1024 * 1024).unwrap();
+        let store_batch =
+            ChainStore::open(dir_batch.path(), Network::Mainnet, 16 * 1024 * 1024).unwrap();
+
+        let genesis = Block::genesis(Network::Mainnet);
+        let t1 = 1_750_000_000u32;
+        let t2 = t1 + 150;
+        let t3 = t1 + 86_400; // Day 2
+
+        // Block 1 (Day 1): Alice receives 500 FIRO coinbase.
+        let cb1 = make_coinbase(1, alice.script_pubkey(), 500_0000_0000);
+        let cb1_txid = cb1.txid();
+        let blk1 = make_block(&genesis, t1, vec![cb1]);
+
+        // Block 2 (Day 1): Alice mints 100 FIRO into Spark (2 OP_SPARKMINT outputs of 60 + 40),
+        // sends 50 FIRO to Bob, 5 FIRO to Carol, and keeps 344.99 FIRO change (0.01 FIRO tx fee).
+        let mut mint_script = vec![Opcode::OP_SPARKMINT.to_u8()];
+        mint_script.extend_from_slice(&[0x42; 33]);
+        let mint_tx = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new())],
+            outputs: vec![
+                TxOut::new(
+                    Amount::from_sat(60_0000_0000),
+                    ScriptBuf::from_bytes(mint_script.clone()),
+                ),
+                TxOut::new(
+                    Amount::from_sat(40_0000_0000),
+                    ScriptBuf::from_bytes(mint_script),
+                ),
+                TxOut::new(Amount::from_sat(50_0000_0000), bob.script_pubkey()),
+                TxOut::new(Amount::from_sat(5_0000_0000), carol.script_pubkey()),
+                TxOut::new(Amount::from_sat(344_9900_0000), alice.script_pubkey()),
+            ],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let mint_txid = mint_tx.txid();
+        let cb2 = make_coinbase(2, alice.script_pubkey(), 10_0000_0000);
+        let cb2_txid = cb2.txid();
+        let blk2 = make_block(&blk1, t2, vec![cb2, mint_tx]);
+
+        // Block 3 (Day 2):
+        //  - Spark V2 spend unshields 30 FIRO to Carol, pays 0.01 FIRO Spark fee, creates 1 SMint coin
+        //    and reveals 2 tags (net Spark pool drops from 100 FIRO to 69.99 FIRO).
+        //  - Bob drains his entire 50 FIRO to Carol (Bob balance -> 0, removed from addr_by_balance!).
+        let spend_payload_obj = SpendTransaction {
+            version: SpendTransactionVersion::V1,
+            expected_output_count: 1,
+            cover_set_sizes: BTreeMap::new(),
+            cover_set_representations: BTreeMap::new(),
+            out_coins: Vec::new(),
+            set_id_block_hash: BTreeMap::new(),
+            cover_set_ids: vec![0, 0],
+            fee: 1_000_000, // 0.01 FIRO
+            vout: 0,
+            extension_commitment: Uint256::ZERO,
+            s1: vec![SparkPoint::GENERATOR, SparkPoint::GENERATOR],
+            c1: vec![SparkPoint::GENERATOR, SparkPoint::GENERATOR],
+            tags: vec![SparkPoint::GENERATOR, SparkPoint::GENERATOR],
+            grootle_proofs: vec![GrootleProof::default(), GrootleProof::default()],
+            chaum_proof_v1: ChaumProofV1::default(),
+            chaum_proof_v2: ChaumProofV2::default(),
+            balance_proof: SchnorrProof::default(),
+            range_proof: BpPlusProof::default(),
+        };
+        let mut spend_payload = Vec::new();
+        spend_payload_obj
+            .encode_payload(&mut spend_payload)
+            .unwrap();
+        let mut smint_script = vec![Opcode::OP_SPARKSMINT.to_u8()];
+        smint_script.extend_from_slice(&[0x55; 33]);
+        let spark_spend = Transaction {
+            version: 3,
+            tx_type: TxType::Spark,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new())],
+            outputs: vec![
+                TxOut::new(Amount::from_sat(0), ScriptBuf::from_bytes(smint_script)),
+                TxOut::new(Amount::from_sat(30_0000_0000), carol.script_pubkey()),
+            ],
+            lock_time: 0,
+            extra_payload: spend_payload,
+        };
+        let spark_spend_txid = spark_spend.txid();
+        let bob_drain = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(mint_txid, 2), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(49_9900_0000),
+                carol.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let cb3 = make_coinbase(3, alice.script_pubkey(), 10_0000_0000);
+        let blk3 = make_block(&blk2, t3, vec![cb3, spark_spend, bob_drain]);
+
+        store.connect_blocks_batch(&[(0, &genesis)]).unwrap();
+        store.connect_blocks_batch(&[(1, &blk1)]).unwrap();
+        store.connect_blocks_batch(&[(2, &blk2)]).unwrap();
+
+        // Check block_txids O(1) lookup (no block blob decode).
+        assert_eq!(
+            store.get_block_txids(2).unwrap(),
+            Some(vec![cb2_txid, mint_txid])
+        );
+
+        let s2 = store.chain_summary().unwrap();
+        assert_eq!(s2.total_spark_mints, 2);
+        assert_eq!(s2.total_spark_spends, 0);
+        assert_eq!(s2.total_spark_minted_sat, 100_0000_0000);
+        assert_eq!(s2.total_spark_unshielded_sat, 0);
+        assert_eq!(s2.total_spark_fees_sat, 0);
+        assert_eq!(s2.spark_pool_sat, 100_0000_0000);
+        assert_eq!(s2.total_spark_coins, 2);
+        assert_eq!(s2.total_spark_tags, 0);
+        assert_eq!(s2.funded_address_count, 3);
+
+        let rich2 = store.list_rich_addresses(10).unwrap();
+        assert_eq!(rich2.len(), 3);
+        assert_eq!(rich2[0].0, ak_alice);
+        assert_eq!(rich2[0].1.balance_sat, 354_9900_0000); // 344.99 change + 10 cb2
+        assert_eq!(rich2[1].0, ak_bob);
+        assert_eq!(rich2[1].1.balance_sat, 50_0000_0000);
+        assert_eq!(rich2[2].0, ak_carol);
+        assert_eq!(rich2[2].1.balance_sat, 5_0000_0000);
+
+        let dist2 = store.wealth_distribution().unwrap();
+        // Carol (5 FIRO) -> tier 1 ("1 – 10 FIRO"); Bob (50 FIRO) -> tier 2 ("10 – 100 FIRO");
+        // Alice (354.99 FIRO) -> tier 3 ("100 – 1,000 FIRO").
+        assert_eq!(dist2[1].address_count, 1);
+        assert_eq!(dist2[1].balance_sat, 5_0000_0000);
+        assert_eq!(dist2[2].address_count, 1);
+        assert_eq!(dist2[2].balance_sat, 50_0000_0000);
+        assert_eq!(dist2[3].address_count, 1);
+        assert_eq!(dist2[3].balance_sat, 354_9900_0000);
+
+        let day1 = t1 / 86_400;
+        let day2 = t3 / 86_400;
+        let daily2 = store.list_daily_stats().unwrap();
+        let d1_at_2 = daily2.iter().find(|(d, _)| *d == day1).unwrap().1;
+        assert_eq!(d1_at_2.spark_minted_sat, 100_0000_0000);
+        assert_eq!(d1_at_2.spark_unshielded_sat, 0);
+        assert_eq!(d1_at_2.spark_fees_sat, 0);
+        assert_eq!(d1_at_2.end_spark_pool_sat, 100_0000_0000);
+
+        // Connect Block 3: Spark spend reduces pool to 69.99 FIRO; Bob drains to 0!
+        store.connect_blocks_batch(&[(3, &blk3)]).unwrap();
+        let s3 = store.chain_summary().unwrap();
+        assert_eq!(s3.total_spark_mints, 2);
+        assert_eq!(s3.total_spark_spends, 1);
+        assert_eq!(s3.total_spark_minted_sat, 100_0000_0000);
+        assert_eq!(s3.total_spark_unshielded_sat, 30_0000_0000);
+        assert_eq!(s3.total_spark_fees_sat, 1_000_000);
+        assert_eq!(s3.spark_pool_sat, 69_9900_0000);
+        assert_eq!(s3.total_spark_coins, 3); // 2 mints + 1 smint
+        assert_eq!(s3.total_spark_tags, 2);
+        assert_eq!(s3.funded_address_count, 2); // Alice + Carol (Bob drained to 0)
+
+        let rich3 = store.list_rich_addresses(10).unwrap();
+        assert_eq!(rich3.len(), 2);
+        assert_eq!(rich3[0].0, ak_alice);
+        assert_eq!(rich3[0].1.balance_sat, 364_9900_0000);
+        assert_eq!(rich3[1].0, ak_carol);
+        assert_eq!(rich3[1].1.balance_sat, 84_9900_0000); // 5 + 30 spark + 49.99 bob
+
+        // Spark events reverse cursor pagination.
+        let evs1 = store.list_spark_events(None, 1).unwrap();
+        assert_eq!(evs1.len(), 1);
+        assert_eq!(evs1[0].0, 3);
+        assert_eq!(evs1[0].2.txid, spark_spend_txid.to_bytes());
+        assert_eq!(evs1[0].2.transparent_out_sat, 30_0000_0000);
+        assert_eq!(evs1[0].2.fee_sat, 1_000_000);
+        let evs2 = store
+            .list_spark_events(Some((evs1[0].0, evs1[0].1)), 5)
+            .unwrap();
+        assert_eq!(evs2.len(), 1);
+        assert_eq!(evs2[0].0, 2);
+        assert_eq!(evs2[0].2.txid, mint_txid.to_bytes());
+        assert_eq!(evs2[0].2.minted_sat, 100_0000_0000);
+
+        let daily3 = store.list_daily_stats().unwrap();
+        let d2_at_3 = daily3.iter().find(|(d, _)| *d == day2).unwrap().1;
+        assert_eq!(d2_at_3.spark_minted_sat, 0);
+        assert_eq!(d2_at_3.spark_unshielded_sat, 30_0000_0000);
+        assert_eq!(d2_at_3.spark_fees_sat, 1_000_000);
+        assert_eq!(d2_at_3.end_spark_pool_sat, 69_9900_0000);
+
+        // Batch-connect parity across every table (including block_txids, addr_txs, addr_by_balance).
+        store_batch
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2), (3, &blk3)])
+            .unwrap();
+        assert_eq!(
+            store_batch.debug_dump_all_tables().unwrap(),
+            store.debug_dump_all_tables().unwrap()
+        );
+
+        // Rollback to Block 2 restores exact Spark pool, Bob's funded entry, rich list, block_txids & daily stats.
+        store.rollback_to_height(2).unwrap();
+        assert_eq!(store.chain_summary().unwrap(), s2);
+        assert_eq!(store.list_rich_addresses(10).unwrap(), rich2);
+        assert_eq!(store.wealth_distribution().unwrap(), dist2);
+        assert_eq!(store.list_daily_stats().unwrap(), daily2);
+        assert!(store.get_block_txids(3).unwrap().is_none());
     }
 }

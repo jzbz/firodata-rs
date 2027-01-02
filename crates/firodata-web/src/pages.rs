@@ -16,7 +16,7 @@ use firo_rs::primitives::encoding::{deserialize, serialized_size};
 use firo_rs::spark::SparkNameTxData;
 use firo_rs::{BlockHash, Transaction, TransparentAddress, TransparentAddressKind, TxType, Txid};
 use firodata_crawler::{NetworkNode, NetworkSummary, RankedCount};
-use firodata_db::{AddrKey, BlockMeta, ScriptKind};
+use firodata_db::{AddrKey, BlockMeta, ScriptKind, SparkEventKind};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
@@ -175,6 +175,8 @@ struct DashboardTemplate {
     mempool_count: usize,
     mempool_bytes: String,
     mempool_islocks: usize,
+    spark_pool: String,
+    spark_pool_pct: String,
     spark_mints: String,
     spark_spends: String,
     price_usd: Option<String>,
@@ -282,6 +284,11 @@ fn dashboard_blocking(state: &AppState) -> Response {
         mempool_count: mp.tx_count,
         mempool_bytes: fmt_int(mp.total_bytes as u64),
         mempool_islocks: mp.islock_count,
+        spark_pool: fmt_firo_short(summary.spark_pool_sat),
+        spark_pool_pct: format!(
+            "{:.2}",
+            summary.spark_pool_percent(supply.circulating_supply_sat)
+        ),
         spark_mints: fmt_int(summary.total_spark_mints),
         spark_spends: fmt_int(summary.total_spark_spends),
         price_usd,
@@ -1032,6 +1039,323 @@ fn parse_cursor(s: &str) -> Option<(u32, u32)> {
     Some((a.parse().ok()?, b.parse().ok()?))
 }
 
+// ── Spark Shielded Pool (/spark) ─────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct SparkQuery {
+    before: Option<String>,
+}
+
+struct SparkEventRow {
+    height: u32,
+    txid: String,
+    txid_short: String,
+    kind_label: &'static str,
+    kind_badge: &'static str,
+    coin_count: u16,
+    tag_count: u16,
+    minted_sat: u64,
+    minted_firo: String,
+    transparent_out_sat: u64,
+    unshielded_firo: String,
+    fee_firo: String,
+}
+
+#[derive(Template)]
+#[template(path = "spark.html")]
+struct SparkTemplate {
+    chrome: Chrome,
+    spark_pool_firo: String,
+    spark_pool_pct: String,
+    spark_pool_usd: Option<String>,
+    total_minted_firo: String,
+    total_unshielded_firo: String,
+    total_fees_firo: String,
+    total_mints: u64,
+    total_spends: u64,
+    total_coins: u64,
+    total_tags: u64,
+    charts: Vec<ChartCard>,
+    events: Vec<SparkEventRow>,
+    next_cursor: Option<String>,
+}
+
+pub async fn spark_page(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+    Query(q): Query<SparkQuery>,
+) -> Response {
+    run_blocking(move || spark_page_blocking(&state, &caches, &q)).await
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn spark_page_blocking(state: &AppState, caches: &WebCaches, q: &SparkQuery) -> Response {
+    const PAGE: usize = 50;
+    let summary = state.store.chain_summary().unwrap_or_default();
+    let supply = firodata_db::supply_breakdown(
+        state.network,
+        summary.indexed_height,
+        summary.total_issued_sat,
+    );
+    let before = q.before.as_deref().and_then(parse_cursor);
+    let raw = state
+        .store
+        .list_spark_events(before, PAGE)
+        .unwrap_or_default();
+    let next_cursor = if raw.len() == PAGE {
+        raw.last().map(|(h, idx, _)| format!("{h}:{idx}"))
+    } else {
+        None
+    };
+
+    let events: Vec<SparkEventRow> = raw
+        .into_iter()
+        .map(|(height, _idx, ev)| {
+            let txid = Txid::from_bytes(ev.txid).to_string();
+            let (kind_label, kind_badge) = match ev.kind {
+                SparkEventKind::Mint => ("Mint", "badge-crimson"),
+                SparkEventKind::SpendV1 => ("Spend V1", "badge-violet"),
+                SparkEventKind::SpendV2 => ("Spend V2", "badge-violet"),
+            };
+            SparkEventRow {
+                height,
+                txid_short: short_hash(&txid),
+                txid,
+                kind_label,
+                kind_badge,
+                coin_count: ev.coin_count,
+                tag_count: ev.tag_count,
+                minted_sat: ev.minted_sat,
+                minted_firo: fmt_firo(ev.minted_sat),
+                transparent_out_sat: ev.transparent_out_sat,
+                unshielded_firo: fmt_firo(ev.transparent_out_sat),
+                fee_firo: fmt_firo(ev.fee_sat),
+            }
+        })
+        .collect();
+
+    let daily = caches.daily_stats(&state.store);
+    let spark_days: Vec<_> = daily
+        .iter()
+        .filter(|(_, d)| {
+            d.spark_mints > 0
+                || d.spark_spends > 0
+                || d.spark_minted_sat > 0
+                || d.spark_unshielded_sat > 0
+                || d.end_spark_pool_sat > 0
+        })
+        .collect();
+    let mut charts = Vec::new();
+    if !spark_days.is_empty() {
+        let pool_vals: Vec<f64> = spark_days
+            .iter()
+            .map(|(_, d)| (d.end_spark_pool_sat as f64) / 1e8)
+            .collect();
+        let activity_vals: Vec<f64> = spark_days
+            .iter()
+            .map(|(_, d)| (d.spark_mints + d.spark_spends) as f64)
+            .collect();
+        for (title, color, vals, is_firo) in [
+            ("Spark Shielded Pool (FIRO)", "#b59bff", pool_vals, true),
+            ("Daily Spark Events", "#f0566b", activity_vals, false),
+        ] {
+            let (line_pts, area_pts, min_v, max_v) = build_svg_series(&vals, 600.0, 220.0);
+            let latest = vals.last().copied().unwrap_or(0.0);
+            let fmt = |v: f64| {
+                if is_firo {
+                    fmt_float(v, 2)
+                } else {
+                    fmt_int(v.max(0.0) as u64)
+                }
+            };
+            charts.push(ChartCard {
+                title,
+                color,
+                line_pts,
+                area_pts,
+                min_fmt: fmt(min_v),
+                max_fmt: fmt(max_v),
+                latest_fmt: fmt(latest),
+            });
+        }
+    }
+
+    let spark_pool_usd = state
+        .live_price()
+        .as_deref()
+        .and_then(PriceSnapshot::firo_usd_price)
+        .filter(|_| summary.spark_pool_sat > 0)
+        .map(|u| fmt_sat_usd(summary.spark_pool_sat, u));
+
+    render_html(&SparkTemplate {
+        chrome: state.chrome("Spark Shielded Pool", "spark"),
+        spark_pool_firo: fmt_firo_short(summary.spark_pool_sat),
+        spark_pool_pct: format!(
+            "{:.2}",
+            summary.spark_pool_percent(supply.circulating_supply_sat)
+        ),
+        spark_pool_usd,
+        total_minted_firo: fmt_firo_short(summary.total_spark_minted_sat),
+        total_unshielded_firo: fmt_firo_short(summary.total_spark_unshielded_sat),
+        total_fees_firo: fmt_firo(summary.total_spark_fees_sat),
+        total_mints: summary.total_spark_mints,
+        total_spends: summary.total_spark_spends,
+        total_coins: summary.total_spark_coins,
+        total_tags: summary.total_spark_tags,
+        charts,
+        events,
+        next_cursor,
+    })
+}
+
+// ── Rich List & Wealth Distribution (/richlist) ──────────────────────────────
+
+struct RichlistBracketRow {
+    label: &'static str,
+    address_count: u64,
+    addr_pct: String,
+    balance_firo: String,
+    supply_pct: String,
+    bar_pct: String,
+}
+
+struct RichlistAddrRow {
+    rank: usize,
+    address: String,
+    kind_label: &'static str,
+    is_exchange: bool,
+    balance_firo: String,
+    balance_usd: Option<String>,
+    supply_pct: String,
+    utxo_count: u64,
+    tx_count: u64,
+}
+
+#[derive(Template)]
+#[template(path = "richlist.html")]
+struct RichlistTemplate {
+    chrome: Chrome,
+    funded_address_count: u64,
+    live_utxo_count: u64,
+    circulating_firo: String,
+    top_combined_firo: String,
+    top_combined_pct: String,
+    spark_pool_firo: String,
+    spark_pool_pct: String,
+    has_usd: bool,
+    brackets: Vec<RichlistBracketRow>,
+    rows: Vec<RichlistAddrRow>,
+}
+
+pub async fn richlist_page(State(state): State<AppState>) -> Response {
+    run_blocking(move || richlist_page_blocking(&state)).await
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn richlist_page_blocking(state: &AppState) -> Response {
+    let summary = state.store.chain_summary().unwrap_or_default();
+    let supply = firodata_db::supply_breakdown(
+        state.network,
+        summary.indexed_height,
+        summary.total_issued_sat,
+    );
+    let raw_brackets = state
+        .store
+        .wealth_distribution_arc()
+        .unwrap_or_else(|_| Arc::new(Default::default()));
+    let top = state.store.list_rich_addresses(100).unwrap_or_default();
+
+    let firo_usd_num = state
+        .live_price()
+        .as_deref()
+        .and_then(PriceSnapshot::firo_usd_price);
+    let has_usd = firo_usd_num.is_some();
+
+    let total_addrs: u64 = raw_brackets
+        .iter()
+        .fold(0u64, |acc, b| acc.saturating_add(b.address_count));
+    let max_bracket_bal = raw_brackets
+        .iter()
+        .map(|b| b.balance_sat)
+        .max()
+        .unwrap_or(0);
+
+    let pct_supply = |sat: u64| -> f64 {
+        if supply.circulating_supply_sat == 0 {
+            0.0
+        } else {
+            (sat as f64) * 100.0 / (supply.circulating_supply_sat as f64)
+        }
+    };
+
+    let brackets: Vec<RichlistBracketRow> = raw_brackets
+        .iter()
+        .map(|b| {
+            let addr_pct = if total_addrs == 0 {
+                0.0
+            } else {
+                (b.address_count as f64) * 100.0 / (total_addrs as f64)
+            };
+            let bar_pct = if max_bracket_bal == 0 {
+                0.0
+            } else {
+                ((b.balance_sat as f64) * 100.0 / (max_bracket_bal as f64)).clamp(0.0, 100.0)
+            };
+            RichlistBracketRow {
+                label: b.label,
+                address_count: b.address_count,
+                addr_pct: format!("{addr_pct:.2}"),
+                balance_firo: fmt_firo_short(b.balance_sat),
+                supply_pct: format!("{:.2}", pct_supply(b.balance_sat)),
+                bar_pct: format!("{bar_pct:.1}"),
+            }
+        })
+        .collect();
+
+    let mut top_combined_sat = 0u64;
+    let rows: Vec<RichlistAddrRow> = top
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, (ak, totals))| {
+            let addr = ak.to_address(state.network)?;
+            top_combined_sat = top_combined_sat.saturating_add(totals.balance_sat);
+            let (kind_label, is_exchange) = match addr.kind() {
+                TransparentAddressKind::P2pkh(_) => ("P2PKH", false),
+                TransparentAddressKind::P2sh(_) => ("P2SH", false),
+                TransparentAddressKind::Exchange(_) => ("Exchange", true),
+            };
+            Some(RichlistAddrRow {
+                rank: i + 1,
+                address: addr.to_string(),
+                kind_label,
+                is_exchange,
+                balance_firo: fmt_firo(totals.balance_sat),
+                balance_usd: firo_usd_num.map(|u| fmt_sat_usd(totals.balance_sat, u)),
+                supply_pct: format!("{:.3}", pct_supply(totals.balance_sat)),
+                utxo_count: totals.utxo_count,
+                tx_count: totals.tx_count,
+            })
+        })
+        .collect();
+
+    render_html(&RichlistTemplate {
+        chrome: state.chrome("Rich List", "richlist"),
+        funded_address_count: summary.funded_address_count,
+        live_utxo_count: summary.live_utxo_count,
+        circulating_firo: fmt_firo_short(supply.circulating_supply_sat),
+        top_combined_firo: fmt_firo_short(top_combined_sat),
+        top_combined_pct: format!("{:.2}", pct_supply(top_combined_sat)),
+        spark_pool_firo: fmt_firo_short(summary.spark_pool_sat),
+        spark_pool_pct: format!(
+            "{:.2}",
+            summary.spark_pool_percent(supply.circulating_supply_sat)
+        ),
+        has_usd,
+        brackets,
+        rows,
+    })
+}
+
 // ── Spark Names (/names) ─────────────────────────────────────────────────────
 
 const LOWER_LETTERS: [&str; 26] = [
@@ -1632,12 +1956,27 @@ fn charts_page_blocking(state: &AppState, caches: &WebCaches) -> Response {
             .iter()
             .map(|(_, d)| (d.spark_mints + d.spark_spends) as f64)
             .collect();
+        let spark_pool_vals: Vec<f64> = daily
+            .iter()
+            .map(|(_, d)| (d.end_spark_pool_sat as f64) / 1e8)
+            .collect();
+        let spark_vol_vals: Vec<f64> = daily
+            .iter()
+            .map(|(_, d)| ((d.spark_minted_sat + d.spark_unshielded_sat) as f64) / 1e8)
+            .collect();
 
-        let specs: [(&'static str, &'static str, Vec<f64>, bool); 4] = [
+        let specs: [(&'static str, &'static str, Vec<f64>, bool); 6] = [
             ("Daily Transactions", "#f0566b", tx_vals, false),
             ("Blocks Mined / Day", "#f2a84b", blk_vals, false),
             ("Daily Fees (FIRO)", "#42c997", fee_vals, true),
             ("Daily Spark Events", "#b59bff", spark_vals, false),
+            (
+                "Spark Shielded Pool (FIRO)",
+                "#72c4ff",
+                spark_pool_vals,
+                true,
+            ),
+            ("Daily Spark Volume (FIRO)", "#f2d379", spark_vol_vals, true),
         ];
 
         for (title, color, vals, is_firo) in specs {

@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Rich List &amp; Wealth Distribution</h1>
+    <p class="page-sub">Top funded transparent and Exchange Firo addresses ranked live from the active UTXO set</p>
+  </div>
+  <div class="flex">
+    <a class="btn" href="/spark">Spark Pool</a>
+    <a class="btn" href="/charts">Charts</a>
+    <a class="btn" href="/api/v1/richlist">JSON</a>
+  </div>
+</div>
+
+<section class="kpi-grid">
+  <div class="kpi">
+    <div class="label">Funded Addresses</div>
+    <div class="value">{{ funded_address_count|commas }}</div>
+    <div class="sub">Transparent &amp; Exchange addresses with balance &gt; 0</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Live UTXOs</div>
+    <div class="value">{{ live_utxo_count|commas }}</div>
+    <div class="sub">Active unspent outputs in UTXO set</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Top {{ rows.len()|commas }} Combined</div>
+    <div class="value">{{ top_combined_firo }} <span class="text-muted" style="font-size:13px">FIRO</span></div>
+    <div class="sub">{{ top_combined_pct }}% of {{ circulating_firo }} FIRO circulating</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Spark Shielded Pool</div>
+    <div class="value">{{ spark_pool_firo }} <span class="text-muted" style="font-size:13px">FIRO</span></div>
+    <div class="sub">{{ spark_pool_pct }}% shielded (excluded from transparent list)</div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Balance Distribution</h2>
+    <span class="text-muted mono" style="font-size:12px">{{ funded_address_count|commas }} funded transparent addresses</span>
+  </div>
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Balance Tier</th>
+          <th class="num">Addresses</th>
+          <th class="num">% Addresses</th>
+          <th class="num">Total Balance (FIRO)</th>
+          <th>Share of Supply</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for b in brackets %}
+        <tr>
+          <td class="mono" style="font-weight:600">{{ b.label }}</td>
+          <td class="num">{{ b.address_count|commas }}</td>
+          <td class="num text-muted">{{ b.addr_pct }}%</td>
+          <td class="num">{{ b.balance_firo }}</td>
+          <td>
+            <div class="denom-share">
+              <div class="bar"><div class="bar-fill" style="width:{{ b.bar_pct }}%"></div></div>
+              <span class="mono text-muted" style="font-size:12px">{{ b.supply_pct }}%</span>
+            </div>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Top {{ rows.len()|commas }} Addresses</h2>
+    <span class="text-muted mono" style="font-size:12px">Ranked by live unspent balance</span>
+  </div>
+  {% if rows.is_empty() %}
+    <div class="empty">No funded addresses indexed yet.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Address</th>
+          <th>Type</th>
+          <th class="num">Balance (FIRO)</th>
+          {% if has_usd %}<th class="num">Value (USD)</th>{% endif %}
+          <th class="num">% Supply</th>
+          <th class="num">UTXOs</th>
+          <th class="num">Txs</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for r in rows %}
+        <tr>
+          <td class="mono text-muted">{{ r.rank }}</td>
+          <td class="mono"><a class="link" href="/address/{{ r.address }}">{{ r.address }}</a></td>
+          <td><span class="badge{% if r.is_exchange %} badge-ember{% endif %}">{{ r.kind_label }}</span></td>
+          <td class="num">{{ r.balance_firo }}</td>
+          {% if has_usd %}
+            <td class="num text-muted">{% if let Some(u) = r.balance_usd %}{{ u }}{% else %}—{% endif %}</td>
+          {% endif %}
+          <td class="num">{{ r.supply_pct }}%</td>
+          <td class="num">{{ r.utxo_count|commas }}</td>
+          <td class="num">{{ r.tx_count|commas }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,114 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Spark Shielded Pool</h1>
+    <p class="page-sub">Live Firo Spark shielded supply, cumulative inflows/outflows, and recent mint/spend activity</p>
+  </div>
+  <div class="flex">
+    <a class="btn" href="/names">Spark Names</a>
+    <a class="btn" href="/charts">Charts</a>
+    <a class="btn" href="/api/v1/spark">JSON</a>
+  </div>
+</div>
+
+<section class="kpi-grid">
+  <div class="kpi">
+    <div class="label">Spark Shielded Pool</div>
+    <div class="value">{{ spark_pool_firo }} <span class="text-muted" style="font-size:13px">FIRO</span></div>
+    <div class="sub">{{ spark_pool_pct }}% of circulating supply{% if let Some(u) = spark_pool_usd %} · ≈ {{ u }}{% endif %}</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Total Shielded (Mints)</div>
+    <div class="value">{{ total_minted_firo }} <span class="text-muted" style="font-size:13px">FIRO</span></div>
+    <div class="sub">{{ total_mints|commas }} OP_SPARKMINT outputs</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Total Unshielded</div>
+    <div class="value">{{ total_unshielded_firo }} <span class="text-muted" style="font-size:13px">FIRO</span></div>
+    <div class="sub">{{ total_spends|commas }} spend txs · {{ total_fees_firo }} FIRO Spark fees</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Anonymity Set Activity</div>
+    <div class="value">{{ total_coins|commas }}</div>
+    <div class="sub">Spark coins created · {{ total_tags|commas }} spend tags revealed</div>
+  </div>
+</section>
+
+{% if !charts.is_empty() %}
+<div class="grid-2">
+  {% for c in charts %}
+  <div class="panel">
+    <div class="panel-head">
+      <h2>{{ c.title }}</h2>
+      <span class="mono text-muted" style="font-size:12px">Latest: {{ c.latest_fmt }}</span>
+    </div>
+    <div class="panel-body">
+      <svg class="chart-svg" viewBox="0 0 600 220" preserveAspectRatio="none" role="img" aria-label="{{ c.title }}">
+        <defs>
+          <linearGradient id="spark-grad-{{ loop.index }}" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="{{ c.color }}" stop-opacity="0.32"/>
+            <stop offset="100%" stop-color="{{ c.color }}" stop-opacity="0.01"/>
+          </linearGradient>
+        </defs>
+        <polygon points="{{ c.area_pts }}" fill="url(#spark-grad-{{ loop.index }})"/>
+        <polyline points="{{ c.line_pts }}" fill="none" stroke="{{ c.color }}" stroke-width="2.2" stroke-linejoin="round"/>
+      </svg>
+      <div class="flex mt-2" style="justify-content:space-between;font-size:11.5px;color:var(--muted)">
+        <span class="mono">Min: {{ c.min_fmt }}</span>
+        <span class="mono">Max: {{ c.max_fmt }}</span>
+      </div>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Recent Spark Events</h2>
+    <span class="text-muted mono" style="font-size:12px">{{ total_mints|commas }} mints · {{ total_spends|commas }} spends</span>
+  </div>
+  {% if events.is_empty() %}
+    <div class="empty">No Spark mint or spend transactions indexed yet.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Height</th>
+          <th>Txid</th>
+          <th>Type</th>
+          <th class="num">Coins</th>
+          <th class="num">Tags</th>
+          <th class="num">Shielded (FIRO)</th>
+          <th class="num">Unshielded (FIRO)</th>
+          <th class="num">Fee (FIRO)</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for ev in events %}
+        <tr>
+          <td class="mono"><a class="link" href="/block/{{ ev.height }}">{{ ev.height|commas }}</a></td>
+          <td class="mono"><a class="link" href="/tx/{{ ev.txid }}">{{ ev.txid_short }}</a></td>
+          <td><span class="badge {{ ev.kind_badge }}">{{ ev.kind_label }}</span></td>
+          <td class="num">{{ ev.coin_count|commas }}</td>
+          <td class="num">{{ ev.tag_count|commas }}</td>
+          <td class="num">{% if ev.minted_sat > 0 %}{{ ev.minted_firo }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+          <td class="num">{% if ev.transparent_out_sat > 0 %}{{ ev.unshielded_firo }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+          <td class="num">{{ ev.fee_firo }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if let Some(cur) = next_cursor %}
+  <div class="pager">
+    <div><a class="btn" href="/spark">← Latest</a></div>
+    <span class="text-muted mono" style="font-size:12px">Showing up to 50 events</span>
+    <div><a class="btn" href="/spark?before={{ cur }}">Older events →</a></div>
+  </div>
+  {% endif %}
+  {% endif %}
+</section>
+{% endblock %}

@@ -39,7 +39,7 @@
           <td class="nowrap"><span class="badge badge-green">GET</span></td>
           <td class="mono nowrap">/api/v1/status</td>
           <td class="text-muted">—</td>
-          <td class="api-desc">Sync state, tip height/hash, mined &amp; circulating supply, Spark totals, masternodes, mempool, and node counts</td>
+          <td class="api-desc">Sync state, tip height/hash, mined &amp; circulating supply, Spark pool, UTXO &amp; funded address counts, masternodes, mempool, and node counts</td>
           <td class="num nowrap"><a class="link mono" href="/api/v1/status">Try</a></td>
         </tr>
         <tr>
@@ -93,10 +93,24 @@
         </tr>
         <tr>
           <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1/spark</td>
+          <td class="mono api-param">?before=&lt;h:idx&gt;&amp;limit=&lt;1..100&gt;</td>
+          <td class="api-desc">Spark shielded pool balance, cumulative minted/unshielded/fees, daily Spark time series, and paginated recent Spark events</td>
+          <td class="num nowrap"><a class="link mono" href="/api/v1/spark">Try</a></td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
           <td class="mono nowrap">/api/v1/spark/names</td>
           <td class="text-muted">—</td>
           <td class="api-desc">Registered Spark Names directory (active first, up to 10,000 entries)</td>
           <td class="num nowrap"><a class="link mono" href="/api/v1/spark/names">Try</a></td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1/richlist</td>
+          <td class="mono api-param">?limit=&lt;1..500&gt;</td>
+          <td class="api-desc">7-tier transparent balance distribution and top funded Firo addresses (default <code>limit=100</code>)</td>
+          <td class="num nowrap"><a class="link mono" href="/api/v1/richlist?limit=25">Try</a></td>
         </tr>
         <tr>
           <td class="nowrap"><span class="badge badge-green">GET</span></td>

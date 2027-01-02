@@ -44,8 +44,8 @@ const fn cp(height: u32, hex: &[u8; 64]) -> Checkpoint {
 /// Verified Firo Mainnet checkpoints spanning Legacy, MTP, and FiroPoW eras.
 ///
 /// Historical checkpoints (`14_000..=341_100`) match `src/chainparams.cpp` in
-/// `firoorg/firo`; `0`, `1`, `120_000`, and `1_426_174` are additionally pinned
-/// against live mainnet fixtures.
+/// `firoorg/firo`; `0`, `1`, `120_000`, `1_426_174`, and `1_430_000` are
+/// additionally pinned against live ChainLocked mainnet blocks.
 pub const MAINNET_CHECKPOINTS: &[Checkpoint] = &[
     cp(
         0,
@@ -86,6 +86,10 @@ pub const MAINNET_CHECKPOINTS: &[Checkpoint] = &[
     cp(
         1_426_174,
         b"4a2cf0335cde331f22fc3790abe9d489ec7d7f6e0f4d9102c0c8acadc7bf4c8f",
+    ),
+    cp(
+        1_430_000,
+        b"6b3aad79d777528bdca0d0992f94f3f5aa6f269193ab52a37d027ea1faf16c3c",
     ),
 ];
 
@@ -264,6 +268,12 @@ mod tests {
             "MAINNET_CHECKPOINTS must be strictly sorted by ascending height"
         );
         assert!(is_checkpoint_height(Network::Mainnet, 419_264));
+        assert!(is_checkpoint_height(Network::Mainnet, 1_430_000));
+        assert_eq!(last_checkpoint_height(Network::Mainnet), 1_430_000);
+        assert_eq!(
+            MAINNET_CHECKPOINTS.last().unwrap().hash.to_string(),
+            "6b3aad79d777528bdca0d0992f94f3f5aa6f269193ab52a37d027ea1faf16c3c"
+        );
         assert_eq!(
             next_checkpoint_above(Network::Mainnet, 341_100).map(|c| c.height),
             Some(419_264)

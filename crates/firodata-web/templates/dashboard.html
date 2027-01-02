@@ -38,9 +38,9 @@
     <div class="sub">{{ mempool_bytes }} B · {{ mempool_islocks|commas }} InstantSend</div>
   </div>
   <div class="kpi">
-    <div class="label">Spark Activity</div>
-    <div class="value">{{ spark_mints }}</div>
-    <div class="sub">Mints · {{ spark_spends }} spends indexed</div>
+    <div class="label"><a class="link" href="/spark" style="color:inherit">Spark Shielded Pool</a></div>
+    <div class="value">{{ spark_pool }} <span class="text-muted" style="font-size:13px">FIRO</span></div>
+    <div class="sub">{{ spark_pool_pct }}% of supply · {{ spark_mints }} mints / {{ spark_spends }} spends</div>
   </div>
   {% if let Some(usd) = price_usd %}
   <div class="kpi">

@@ -421,7 +421,9 @@ wireJsonForm('tool-verify-form', 'tool-verify-out', '/api/v1/tools/verify-messag
     { title: 'Dashboard', subtitle: 'Overview, latest blocks, mempool & Spark KPIs', href: '/', group: 'Pages', chip: 'Page', chord: 'd', keywords: 'home overview main' },
     { title: 'Blocks', subtitle: 'Browse FiroPoW, MTP & Legacy blocks', href: '/blocks', group: 'Pages', chip: 'Page', chord: 'b', keywords: 'chain height firopow mtp' },
     { title: 'Mempool', subtitle: 'Live unconfirmed transactions & InstantSend locks', href: '/mempool', group: 'Pages', chip: 'Page', chord: 'm', keywords: 'unconfirmed islock pending' },
+    { title: 'Spark Shielded Pool', subtitle: 'Live Spark pool balance, flows & recent mint/spend events', href: '/spark', group: 'Pages', chip: 'Page', chord: 'p', keywords: 'spark privacy pool shielded mint spend' },
     { title: 'Spark Names', subtitle: 'On-chain Spark alias directory & search', href: '/names', group: 'Pages', chip: 'Page', chord: 's', keywords: 'alias spark privacy directory' },
+    { title: 'Rich List', subtitle: 'Top funded transparent addresses & balance distribution', href: '/richlist', group: 'Pages', chip: 'Page', chord: 'r', keywords: 'richlist wealth distribution top holders' },
     { title: 'Masternodes', subtitle: 'Deterministic Masternode List & LLMQ quorums', href: '/masternodes', group: 'Pages', chip: 'Page', chord: 'l', keywords: 'mn llmq chainlock evo' },
     { title: 'Charts', subtitle: 'Historical issuance, fees, Spark mints & difficulty', href: '/charts', group: 'Pages', chip: 'Page', chord: 'c', keywords: 'graphs metrics' },
     { title: 'World Map', subtitle: 'Global P2P node & Masternode distribution', href: '/map', group: 'Network', chip: 'Map', chord: 'w', keywords: 'geo peers globe' },
@@ -527,8 +529,13 @@ wireJsonForm('tool-verify-form', 'tool-verify-out', '/api/v1/tools/verify-messag
         }
       : null;
 
+    const toolsIdx = STATIC_ITEMS.findIndex((it) => it.group === 'Tools & Actions');
     const catalog = tipItem
-      ? [...STATIC_ITEMS.slice(0, 10), tipItem, ...STATIC_ITEMS.slice(10)]
+      ? [
+          ...STATIC_ITEMS.slice(0, toolsIdx >= 0 ? toolsIdx : STATIC_ITEMS.length),
+          tipItem,
+          ...STATIC_ITEMS.slice(toolsIdx >= 0 ? toolsIdx : STATIC_ITEMS.length),
+        ]
       : STATIC_ITEMS;
 
     const curPath = typeof window !== 'undefined' && window.location ? window.location.pathname : '';
